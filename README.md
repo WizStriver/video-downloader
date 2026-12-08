@@ -35,7 +35,7 @@ download.bat "https://www.huya.com/video/play/1234567890.html" 1080P "http://127
 ### 方式二：PowerShell 高级参数调用
 
 ```powershell
-# 默认直连下载 1080P 到当前用户的 Downloads 目录
+# 默认直连下载 1080P 到 Windows 系统“下载”文件夹（shell:Downloads）
 .\scripts\huya_dl.ps1 -Url "https://www.huya.com/video/play/1234567890.html"
 
 # 自定义输出目录、并发数与详细日志（如本地网络被限速，可按需加上 -Proxy）
@@ -48,7 +48,7 @@ download.bat "https://www.huya.com/video/play/1234567890.html" 1080P "http://127
 常用参数说明：
 - `-Quality`：清晰度，支持 `1080P`、`720P`、`360P`（默认 `1080P`）。
 - `-Proxy`：可选代理地址，默认为空（直连，无需代理）。若所在网络直连虎牙 CDN 超时或被限速，可手动传入例如 `-Proxy "http://127.0.0.1:7890"`。
-- `-OutDir`：保存目录，默认 `$env:USERPROFILE\Downloads`。
+- `-OutDir`：保存目录，默认自动读取 Windows 系统“下载”文件夹（`shell:Downloads`，支持已迁移到其他盘符如 `D:\Users\<YourName>\Downloads` 的目录）。
 - `-Threads`：HLS 分片并发下载线程数，默认 `24`。
 - `-KeepTs`：封装完成后保留原始 `.raw.ts` 文件。
 - `-NoAliCdn`：禁用自动从 `videotx-platform` 切换到 `videoal-platform`。

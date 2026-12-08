@@ -17,7 +17,7 @@ param(
 
     [string]$Proxy = "",
 
-    [string]$OutDir = "$env:USERPROFILE\Downloads",
+    [string]$OutDir = "",
 
     [int]$Threads = 24,
 
@@ -120,6 +120,26 @@ function Set-ConsoleTitleSafe {
     }
 }
 
+function Get-DefaultDownloadsDir {
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $ns = $shell.NameSpace('shell:Downloads')
+        if ($null -ne $ns -and -not [string]::IsNullOrWhiteSpace($ns.Self.Path)) {
+            return [string]$ns.Self.Path
+        }
+    } catch {
+    }
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction SilentlyContinue
+        $regVal = Get-Prop $reg '{374DE290-123F-4565-9164-39C4925E467B}' ''
+        if (-not [string]::IsNullOrWhiteSpace($regVal)) {
+            return [System.Environment]::ExpandEnvironmentVariables([string]$regVal)
+        }
+    } catch {
+    }
+    return (Join-Path $env:USERPROFILE 'Downloads')
+}
+
 function Resolve-ToolPath {
     param(
         [string]$BundledRelativePath,
@@ -150,6 +170,9 @@ try {
     $ytVer = (& $YtDlp --version | Select-Object -First 1)
     if ([string]::IsNullOrWhiteSpace($ytVer)) { $ytVer = "未知" } else { $ytVer = $ytVer.Trim() }
 
+    if ([string]::IsNullOrWhiteSpace($OutDir)) {
+        $OutDir = Get-DefaultDownloadsDir
+    }
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $resolvedOutDir = (Resolve-Path -LiteralPath $OutDir).Path
     $freeBytesStart = Get-FreeDriveBytes $resolvedOutDir
