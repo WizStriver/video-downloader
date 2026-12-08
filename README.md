@@ -30,47 +30,50 @@ video-downloader/
 
 ## 快速开始
 
-### 方式一：命令行一键下载（默认直连，未传目录时弹窗选择）
+### 方式一：命令行一键下载（默认直连，未传目录/分辨率时自动提示选择）
 
 ```bat
-:: 不传目录：自动弹出 Windows 文件夹选择窗口（默认定位到系统“下载”文件夹）
+:: 查看帮助
+download.bat -h
+
+:: 最简用法：弹窗选择保存目录 + 查询可用分辨率后手动选择
 download.bat "https://www.huya.com/video/play/1234567890.html"
 
-:: 直接传目录参数（跳过弹窗）
+:: 直接传目录参数（跳过目录弹窗，仍会列出可选分辨率供手动选择）
 download.bat "https://www.huya.com/video/play/1234567890.html" "D:\Videos"
 
-:: 指定目录 + 清晰度（例如 1080P / 720P / 360P，默认 1080P）
+:: 指定目录 + 分辨率（跳过全部交互；支持 1080P / 720P / 480P / 360P / 2K / 4K / best）
 download.bat "https://www.huya.com/video/play/1234567890.html" "D:\Videos" 720P
 
-:: 弹窗选目录 + 指定代理（当本地网络直连 CDN 限速/超时时按需使用）
+:: 弹窗选目录 + 指定分辨率 + 代理（当本地网络直连 CDN 限速/超时时按需使用）
 download.bat "https://www.huya.com/video/play/1234567890.html" 1080P "http://127.0.0.1:7890"
 ```
 
 ### 方式二：PowerShell 高级参数调用
 
 ```powershell
-# 未指定 -OutDir 时，会弹出 Windows 文件夹选择窗口（默认定位到系统“下载”文件夹）
+# 未指定 -OutDir / -Quality 时：弹窗选目录 + 查询分辨率列表后手动选择
 .\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html"
 
-# 跳过弹窗，直接保存到 Windows 系统“下载”文件夹（shell:Downloads）
+# 跳过全部交互弹窗，直接保存到 Windows 系统“下载”文件夹（shell:Downloads）+ 最高画质
 .\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -NoDialog
 
-# 自定义输出目录、并发数与详细日志（如本地网络被限速，可按需加上 -Proxy）
+# 自定义输出目录、分辨率、并发数与详细日志（如本地网络被限速，可按需加上 -Proxy）
 .\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -Quality 1080P -OutDir ".\downloads" -Threads 24 -VerboseLog
 
-# 仅校验工具、解析元数据与流地址，不实际下载
+# 仅校验工具、解析可选分辨率与流地址，不实际下载
 .\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -DryRun
 ```
 
 常用参数说明：
 - `-OutDir`：保存目录。**不传时默认弹出 Windows 文件夹选择窗口**（起始目录自动定位到系统 `shell:Downloads`）；传入目录则直接保存，不再弹窗。
-- `-NoDialog`：禁止弹窗（适合无人值守/批处理，未传 `-OutDir` 时自动保存到系统 `shell:Downloads`）。
-- `-Quality`：清晰度，默认 `1080P`（虎牙支持 `1080P` / `720P` / `360P`）。
+- `-Quality`：目标画质/分辨率。**不传时自动查询 `yt-dlp` 返回的所有可用分辨率列表并提示输入序号选择**（直接回车默认选最高画质 `[1]`）；传入例如 `1080P`、`720P`、`4K`、`best` 则直接匹配下载。
+- `-NoDialog`：禁止一切交互提示（适合无人值守/批处理，未传 `-OutDir` 时用 `shell:Downloads`，未传 `-Quality` 时自动选最高画质）。
 - `-Proxy`：可选代理地址，默认为空（直连，无需代理）。若所在网络直连视频 CDN 超时或被限速，可手动传入例如 `-Proxy "http://127.0.0.1:7890"`。
 - `-Threads`：并发下载线程数，默认 `24`。
 - `-KeepTs`：HLS 封装完成后保留原始 `.raw.ts` 文件。
 - `-NoCdnOptimize`（兼容旧别名 `-NoAliCdn`）：禁用平台适配器对流地址的 CDN 节点优化。
-- `-DryRun`：演习模式，只输出工具路径、视频信息与流地址（不弹窗、不下载）。
+- `-DryRun`：演习模式，只输出工具路径、可选分辨率与流地址（不弹窗、不下载）。
 - `-VerboseLog`：输出更详细的诊断信息（工具完整路径、`yt-dlp -v` 日志与 `mp4box -info` 完整文本）。
 
 ## 实时进度与封装说明

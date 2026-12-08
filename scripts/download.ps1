@@ -12,7 +12,7 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$Url,
 
-    [string]$Quality = "1080P",
+    [string]$Quality = "",
 
     [string]$Proxy = "",
 
@@ -300,6 +300,152 @@ function Resolve-PlatformAdapter {
     }
 }
 
+function Get-FormatHeight {
+    param($Fmt)
+    $h = Get-Prop $Fmt "height" $null
+    if ($null -ne $h) {
+        $hi = Try-Int ([string]$h)
+        if ($null -ne $hi -and $hi -gt 0) { return $hi }
+    }
+    $res = [string](Get-Prop $Fmt "resolution" "")
+    if ($res -match '(\d+)\s*x\s*(\d+)') {
+        return [int]$Matches[2]
+    }
+    $fid = [string](Get-Prop $Fmt "format_id" "")
+    if ($fid -match '(?i)(\d{3,4})p') {
+        return [int]$Matches[1]
+    }
+    return 0
+}
+
+function Get-SelectableFormats {
+    param($RawFormats)
+    $withUrl = @($RawFormats | Where-Object {
+        $u = [string](Get-Prop $_ "url" "")
+        $ext = [string](Get-Prop $_ "ext" "")
+        $note = [string](Get-Prop $_ "format_note" "")
+        (-not [string]::IsNullOrWhiteSpace($u)) -and ($ext -ne "mhtml") -and ($note -notmatch 'storyboard')
+    })
+    if ($withUrl.Count -eq 0) {
+        return @()
+    }
+    $videoOnly = @($withUrl | Where-Object { ([string](Get-Prop $_ "vcodec" "")) -ne "none" })
+    $candidates = if ($videoOnly.Count -gt 0) { $videoOnly } else { $withUrl }
+    return @($candidates | Sort-Object `
+        @{ Expression = { Get-FormatHeight $_ }; Descending = $true }, `
+        @{ Expression = { $t = Try-Double ([string](Get-Prop $_ "tbr" "")); if ($null -ne $t) { $t } else { 0.0 } }; Descending = $true }, `
+        @{ Expression = { $f = Try-Double ([string](Get-Prop $_ "fps" "")); if ($null -ne $f) { $f } else { 0.0 } }; Descending = $true })
+}
+
+function Format-OptionLine {
+    param(
+        $Fmt,
+        [int]$Index,
+        [bool]$IsDefault
+    )
+    $fid = [string](Get-Prop $Fmt "format_id" "?")
+    $res = [string](Get-Prop $Fmt "resolution" "")
+    if ([string]::IsNullOrWhiteSpace($res)) {
+        $h = Get-FormatHeight $Fmt
+        $res = if ($h -gt 0) { "${h}p" } else { "未知分辨率" }
+    }
+    $ext = [string](Get-Prop $Fmt "ext" "?")
+    $proto = [string](Get-Prop $Fmt "protocol" "?")
+    $extras = New-Object System.Collections.Generic.List[string]
+    $fps = Try-Double ([string](Get-Prop $Fmt "fps" ""))
+    if ($null -ne $fps -and $fps -gt 0) {
+        $extras.Add(("{0:N0}fps" -f $fps))
+    }
+    $tbr = Try-Double ([string](Get-Prop $Fmt "tbr" ""))
+    if ($null -ne $tbr -and $tbr -gt 0) {
+        $extras.Add(("{0:N0}kbps" -f $tbr))
+    }
+    $fs = Try-Double ([string](Get-Prop $Fmt "filesize" ""))
+    if ($null -eq $fs -or $fs -lt 102400) {
+        $fs = Try-Double ([string](Get-Prop $Fmt "filesize_approx" ""))
+    }
+    if ($null -ne $fs -and $fs -ge 102400) {
+        $extras.Add((Format-Size $fs))
+    }
+    $acodec = [string](Get-Prop $Fmt "acodec" "")
+    if ($acodec -eq "none") {
+        $extras.Add("[仅视频]")
+    }
+    $extraText = if ($extras.Count -gt 0) { " | " + ($extras -join ", ") } else { "" }
+    $defText = if ($IsDefault) { "  <-- 默认(最高)" } else { "" }
+    return ("  [{0}] {1,-6} | {2,-10} | {3,-4} | {4}{5}{6}" -f $Index, $fid, $res, $ext, $proto, $extraText, $defText)
+}
+
+function Resolve-SelectedFormat {
+    param(
+        $Formats,
+        [string]$RequestedQuality,
+        [bool]$AllowPrompt,
+        [bool]$IsDryRun
+    )
+    if ($null -eq $Formats -or $Formats.Count -eq 0) {
+        throw "未能从视频元数据中获取到可用播放流。"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($RequestedQuality)) {
+        $q = $RequestedQuality.Trim()
+        if ($q -match '^(?i)best$') {
+            return $Formats[0]
+        }
+        $exact = $Formats | Where-Object { ([string](Get-Prop $_ "format_id" "")) -ieq $q } | Select-Object -First 1
+        if ($exact) { return $exact }
+
+        $targetH = $null
+        if ($q -match '^(?i)4k$') { $targetH = 2160 }
+        elseif ($q -match '^(?i)2k$') { $targetH = 1440 }
+        elseif ($q -match '^(?i)^(\d{3,4})p?$') { $targetH = [int]$Matches[1] }
+
+        if ($null -ne $targetH) {
+            $byH = $Formats | Where-Object { (Get-FormatHeight $_) -eq $targetH } | Select-Object -First 1
+            if ($byH) { return $byH }
+        }
+
+        $availIds = ($Formats | ForEach-Object { [string](Get-Prop $_ "format_id" "?") }) -join ", "
+        Write-Host ("[{0}] 警告：未找到画质 '{1}'（可用：{2}），将自动选用最高画质。" -f (Get-NowStamp), $q, $availIds) -ForegroundColor Yellow
+        return $Formats[0]
+    }
+
+    Write-Host ("[{0}] 查询到以下可选分辨率/格式：" -f (Get-NowStamp)) -ForegroundColor Cyan
+    for ($i = 0; $i -lt $Formats.Count; $i++) {
+        Write-Host (Format-OptionLine -Fmt $Formats[$i] -Index ($i + 1) -IsDefault ($i -eq 0))
+    }
+
+    if ($Formats.Count -eq 1) {
+        Write-Host ("[{0}] 仅有 1 个可选格式，自动选用 [1]。" -f (Get-NowStamp)) -ForegroundColor DarkCyan
+        return $Formats[0]
+    }
+
+    if (-not $AllowPrompt) {
+        if ($IsDryRun) {
+            Write-Host ("  [DryRun 未交互；实际运行时可输入 1-{0} 手动选择，直接回车默认选 1]" -f $Formats.Count) -ForegroundColor Yellow
+        } else {
+            Write-Host ("[{0}] 非交互模式，自动选用最高画质 [1]。" -f (Get-NowStamp)) -ForegroundColor DarkCyan
+        }
+        return $Formats[0]
+    }
+
+    while ($true) {
+        $ans = Read-Host ("请输入序号选择分辨率 [1-{0}]（直接回车默认选 1，输入 q 取消）" -f $Formats.Count)
+        if ([string]::IsNullOrWhiteSpace($ans)) {
+            return $Formats[0]
+        }
+        $trimmed = $ans.Trim()
+        if ($trimmed -match '^(?i)(q|quit|exit)$') {
+            return $null
+        }
+        $idx = 0
+        if ([int]::TryParse($trimmed, [ref]$idx) -and $idx -ge 1 -and $idx -le $Formats.Count) {
+            return $Formats[$idx - 1]
+        }
+        Write-Host ("输入无效：'{0}'，请输入 1 到 {1} 之间的数字，或直接回车选 1 / 输入 q 取消。" -f $trimmed, $Formats.Count) -ForegroundColor Yellow
+    }
+}
+
 function Resolve-ToolPath {
     param(
         [string]$BundledRelativePath,
@@ -371,7 +517,14 @@ try {
     Write-Host ("[{0}] 通用视频便携下载工具 (Video Downloader) 启动 ({1})" -f (Get-NowStamp), (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
     Write-Host ("  识别平台 : {0} (已加载专属适配: {1})" -f $platformDisplay, $loadedText)
     Write-Host ("  目标链接 : {0}" -f $Url)
-    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | 流优化: {3}" -f $Quality, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $optStatus)
+    $qDisplay = if (-not [string]::IsNullOrWhiteSpace($Quality)) {
+        $Quality.Trim()
+    } elseif ($NoDialog -or (-not [Environment]::UserInteractive)) {
+        "自动选择最高画质"
+    } else {
+        "自动查询后手动选择"
+    }
+    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | 流优化: {3}" -f $qDisplay, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $optStatus)
     $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
     Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
     Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
@@ -414,13 +567,15 @@ try {
     $durationSec = if ($null -ne $durationVal) { [double]$durationVal } else { 0.0 }
     $durationStr = if ($durationSec -gt 0) { Format-Span $durationSec } else { "未知" }
 
-    $formats = @(Get-Prop $info "formats" @())
-    $fmt = $formats | Where-Object { (Get-Prop $_ "format_id" "") -eq $Quality } | Select-Object -First 1
-    if (-not $fmt) {
-        $fmt = $formats | Where-Object { -not [string]::IsNullOrWhiteSpace((Get-Prop $_ "url" "")) } | Select-Object -Last 1
-    }
-    if (-not $fmt -or [string]::IsNullOrWhiteSpace((Get-Prop $fmt "url" ""))) {
-        throw "未能从视频元数据中获取到可用播放流。"
+    $rawFormats = @(Get-Prop $info "formats" @())
+    $formats = Get-SelectableFormats -RawFormats $rawFormats
+    $isInputRedirected = $false
+    try { $isInputRedirected = [Console]::IsInputRedirected } catch { $isInputRedirected = $false }
+    $allowQualityPrompt = (-not $DryRun) -and (-not $NoDialog) -and [Environment]::UserInteractive -and (-not $isInputRedirected)
+    $fmt = Resolve-SelectedFormat -Formats $formats -RequestedQuality $Quality -AllowPrompt $allowQualityPrompt -IsDryRun ([bool]$DryRun)
+    if ($null -eq $fmt) {
+        Write-Host ("[{0}] 用户取消了分辨率选择，下载已终止。" -f (Get-NowStamp)) -ForegroundColor Yellow
+        exit 0
     }
 
     $chosenFmtId = [string](Get-Prop $fmt "format_id" $Quality)

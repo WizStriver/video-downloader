@@ -4,13 +4,16 @@ setlocal
 
 :: 多平台视频下载一键入口
 :: 用法:
-::   download.bat <视频URL> [保存目录] [画质] [代理地址]
-::   未传保存目录时，将自动弹出 Windows 文件夹选择窗口。
+::   download.bat <视频URL> [保存目录] [分辨率] [代理地址]
+::   未传保存目录时弹出文件夹选择窗口；未传分辨率时查询可选分辨率后由用户选择。
 
-if "%~1"=="" goto :usage
+if "%~1"=="" goto :usage_err
+if /I "%~1"=="-h" goto :usage_ok
+if /I "%~1"=="--help" goto :usage_ok
+if "%~1"=="/?" goto :usage_ok
 
 set "URL=%~1"
-set "QUALITY=1080P"
+set "QUALITY="
 set "OUTDIR="
 set "PROXY="
 set "FLAGS="
@@ -22,25 +25,8 @@ if not "%~5"=="" call :parse_arg "%~5"
 
 if defined OUTDIR call :fix_outdir
 
-if defined OUTDIR goto :run_with_dir
-if defined PROXY goto :run_nodir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -Quality "%QUALITY%" %FLAGS%
-goto :done
-
-:run_nodir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -Quality "%QUALITY%" -Proxy "%PROXY%" %FLAGS%
-goto :done
-
-:run_with_dir
-if defined PROXY goto :run_dir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -OutDir "%OUTDIR%" -Quality "%QUALITY%" %FLAGS%
-goto :done
-
-:run_dir_proxy
 powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -OutDir "%OUTDIR%" -Quality "%QUALITY%" -Proxy "%PROXY%" %FLAGS%
-goto :done
 
-:done
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" echo.
 if not "%RC%"=="0" echo [download.bat] 任务异常结束，退出码: %RC%
@@ -52,9 +38,15 @@ goto :eof
 
 :parse_arg
 set "ARG=%~1"
-if /I "%ARG%"=="1080P" goto :set_q_1080
-if /I "%ARG%"=="720P"  goto :set_q_720
-if /I "%ARG%"=="360P"  goto :set_q_360
+if /I "%ARG%"=="1080P" goto :set_quality
+if /I "%ARG%"=="720P"  goto :set_quality
+if /I "%ARG%"=="480P"  goto :set_quality
+if /I "%ARG%"=="360P"  goto :set_quality
+if /I "%ARG%"=="1440P" goto :set_quality
+if /I "%ARG%"=="2K"    goto :set_quality
+if /I "%ARG%"=="2160P" goto :set_quality
+if /I "%ARG%"=="4K"    goto :set_quality
+if /I "%ARG%"=="best"  goto :set_quality
 if /I "%ARG%"=="-DryRun" goto :add_dryrun
 if /I "%ARG%"=="-NoDialog" goto :add_nodialog
 if /I "%ARG%"=="-VerboseLog" goto :add_verbose
@@ -65,16 +57,8 @@ if /I "%ARG:~0,9%"=="socks5://" goto :set_proxy
 set "OUTDIR=%ARG%"
 goto :eof
 
-:set_q_1080
-set "QUALITY=1080P"
-goto :eof
-
-:set_q_720
-set "QUALITY=720P"
-goto :eof
-
-:set_q_360
-set "QUALITY=360P"
+:set_quality
+set "QUALITY=%ARG%"
 goto :eof
 
 :add_dryrun
@@ -93,18 +77,28 @@ goto :eof
 set "PROXY=%ARG%"
 goto :eof
 
-:usage
+:usage_ok
+call :print_usage
+exit /b 0
+
+:usage_err
+call :print_usage
+exit /b 1
+
+:print_usage
 echo 用法:
-echo   %~nx0 ^<视频URL^> [保存目录] [1080P^|720P^|360P] [代理地址]
+echo   %~nx0 ^<视频URL^> [保存目录] [分辨率] [代理地址]
 echo.
 echo 说明:
 echo   - 目前内置专属优化平台: 虎牙 (Huya)，其他 yt-dlp 支持平台自动走通用模式
 echo   - 不传 [保存目录] 时，会弹出 Windows 文件夹选择窗口（默认定位到系统“下载”文件夹）
-echo   - 后面的参数顺序可灵活传入（画质 / 目录 / 代理会自动识别）
+echo   - 不传 [分辨率] 时，会先查询可选分辨率列表并由你手动输入序号选择（回车默认最高画质）
+echo   - 后面的参数顺序可灵活传入（分辨率 / 目录 / 代理会自动识别）
+echo   - 支持分辨率简写: 1080P / 720P / 480P / 360P / 1440P / 2K / 2160P / 4K / best
 echo.
 echo 示例:
 echo   %~nx0 "https://www.huya.com/video/play/1234567890.html"
 echo   %~nx0 "https://www.huya.com/video/play/1234567890.html" "D:\Videos"
 echo   %~nx0 "https://www.huya.com/video/play/1234567890.html" "D:\Videos" 720P
 echo   %~nx0 "https://www.huya.com/video/play/1234567890.html" 1080P "http://127.0.0.1:7890"
-exit /b 1
+goto :eof
