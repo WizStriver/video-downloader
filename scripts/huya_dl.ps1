@@ -4,6 +4,7 @@
 .DESCRIPTION
     使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动优选阿里云 CDN 节点，
     默认直连下载（如本地网络对虎牙 CDN 限速或超时，可按需通过 -Proxy 指定代理），
+    提供分阶段计时、实时秒级进度条、分片计数、瞬时/均速与预计完成时间等详细进度，
     完成后无损封装为 Fast-Start 标准 MP4。
 #>
 [CmdletBinding()]
@@ -24,7 +25,9 @@ param(
 
     [switch]$NoAliCdn,
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [switch]$VerboseLog
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +37,88 @@ $ErrorActionPreference = "Stop"
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+
+function Get-NowStamp {
+    return (Get-Date).ToString("HH:mm:ss")
+}
+
+function Get-Prop {
+    param($Obj, [string]$Name, $Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $Default }
+    return $prop.Value
+}
+
+function Try-Double {
+    param([string]$Val)
+    if ([string]::IsNullOrWhiteSpace($Val) -or $Val -in @("NA", "None", "null", "Unknown")) {
+        return $null
+    }
+    $out = 0.0
+    if ([double]::TryParse($Val.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$out)) {
+        return $out
+    }
+    return $null
+}
+
+function Try-Int {
+    param([string]$Val)
+    $d = Try-Double $Val
+    if ($null -eq $d) { return $null }
+    return [int][math]::Round($d)
+}
+
+function Format-Size {
+    param([double]$Bytes)
+    if ($Bytes -lt 0) { return "0 B" }
+    if ($Bytes -ge 1GB) { return ("{0:N2} GiB" -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ("{0:N2} MiB" -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ("{0:N1} KiB" -f ($Bytes / 1KB)) }
+    return ("{0:N0} B" -f $Bytes)
+}
+
+function Format-Speed {
+    param([double]$BytesPerSec)
+    if ($BytesPerSec -le 0) { return "-- B/s" }
+    return ("{0}/s" -f (Format-Size $BytesPerSec))
+}
+
+function Format-Span {
+    param([double]$Seconds)
+    if ($Seconds -lt 0) { $Seconds = 0 }
+    $ts = [TimeSpan]::FromSeconds([math]::Floor($Seconds))
+    $totalHours = [int][math]::Floor($ts.TotalHours)
+    return ("{0:D2}:{1:D2}:{2:D2}" -f $totalHours, $ts.Minutes, $ts.Seconds)
+}
+
+function Get-ProgressBar {
+    param([double]$Percent, [int]$Width = 20)
+    $clamped = [math]::Max(0.0, [math]::Min(100.0, $Percent))
+    $filled = [int][math]::Round(($clamped / 100.0) * $Width)
+    $empty = $Width - $filled
+    return ("[" + ("#" * $filled) + ("-" * $empty) + "]")
+}
+
+function Get-FreeDriveBytes {
+    param([string]$DirPath)
+    try {
+        $root = [System.IO.Path]::GetPathRoot($DirPath)
+        if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+        $di = [System.IO.DriveInfo]::new($root)
+        return [double]$di.AvailableFreeSpace
+    } catch {
+        return $null
+    }
+}
+
+function Set-ConsoleTitleSafe {
+    param([string]$Title)
+    try {
+        $Host.UI.RawUI.WindowTitle = $Title
+    } catch {
+    }
+}
 
 function Resolve-ToolPath {
     param(
@@ -51,116 +136,343 @@ function Resolve-ToolPath {
     throw "未找到必需工具 '$CommandName'（仓库内置路径 $bundled 与系统 PATH 均不存在）。"
 }
 
-$YtDlp  = Resolve-ToolPath -BundledRelativePath "tools\yt-dlp\yt-dlp.exe" -CommandName "yt-dlp"
-$Gpac   = Resolve-ToolPath -BundledRelativePath "tools\gpac\gpac.exe"     -CommandName "gpac"
-$Mp4Box = Resolve-ToolPath -BundledRelativePath "tools\gpac\mp4box.exe"   -CommandName "mp4box"
+$totalWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$stageTimes = [ordered]@{}
+$currentStage = "初始化"
+$rawTs = $null
+$retryCount = 0
 
-$ytBaseArgs = @("--no-update")
-if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
-    $ytBaseArgs += @("--proxy", $Proxy.Trim())
+try {
+    $YtDlp  = Resolve-ToolPath -BundledRelativePath "tools\yt-dlp\yt-dlp.exe" -CommandName "yt-dlp"
+    $Gpac   = Resolve-ToolPath -BundledRelativePath "tools\gpac\gpac.exe"     -CommandName "gpac"
+    $Mp4Box = Resolve-ToolPath -BundledRelativePath "tools\gpac\mp4box.exe"   -CommandName "mp4box"
+
+    $ytVer = (& $YtDlp --version | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($ytVer)) { $ytVer = "未知" } else { $ytVer = $ytVer.Trim() }
+
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $resolvedOutDir = (Resolve-Path -LiteralPath $OutDir).Path
+    $freeBytesStart = Get-FreeDriveBytes $resolvedOutDir
+
+    $ytBaseArgs = @("--no-update")
+    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+        $ytBaseArgs += @("--proxy", $Proxy.Trim())
+    }
+
+    Write-Host "========================================================================" -ForegroundColor DarkCyan
+    Write-Host ("[{0}] 虎牙视频便携下载工具 启动 ({1})" -f (Get-NowStamp), (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
+    Write-Host ("  目标链接 : {0}" -f $Url)
+    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | CDN优选: {3}" -f $Quality, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $(if ($NoAliCdn) { "关闭" } else { "开启(阿里云优先)" }))
+    Write-Host ("  输出目录 : {0}{1}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }))
+    Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
+    if ($VerboseLog) {
+        Write-Host ("  工具路径 : yt-dlp={0}" -f $YtDlp) -ForegroundColor DarkGray
+        Write-Host ("             gpac  ={0}" -f $Gpac) -ForegroundColor DarkGray
+        Write-Host ("             mp4box={0}" -f $Mp4Box) -ForegroundColor DarkGray
+    }
+    Write-Host "========================================================================" -ForegroundColor DarkCyan
+
+    # ---------------- 阶段 1/4：解析视频元数据 ----------------
+    $currentStage = "1/4 解析视频元数据"
+    $sw1 = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host ("[{0}] [1/4] 正在请求虎牙接口解析视频元数据..." -f (Get-NowStamp)) -ForegroundColor Cyan
+
+    # liveapi.huya.com 通常直连更快；若直连失败且配置了代理，则自动回退到代理重试
+    $jsonRaw = & $YtDlp --no-update -j $Url 2>$null
+    if (($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) -and -not [string]::IsNullOrWhiteSpace($Proxy)) {
+        Write-Host ("[{0}] [1/4] 直连解析失败，尝试通过代理 {1} 解析..." -f (Get-NowStamp), $Proxy.Trim()) -ForegroundColor Yellow
+        $jsonRaw = & $YtDlp @ytBaseArgs -j $Url
+    }
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) {
+        throw "解析视频信息失败（EXIT=$LASTEXITCODE）。请检查 URL 或网络连接。"
+    }
+    $sw1.Stop()
+    $stageTimes["解析元数据"] = $sw1.Elapsed.TotalSeconds
+
+    $info = ($jsonRaw -join "`n") | ConvertFrom-Json
+    $vid = [string](Get-Prop $info "id" "unknown")
+    $rawTitle = [string](Get-Prop $info "title" "")
+    $title = if (-not [string]::IsNullOrWhiteSpace($rawTitle)) { $rawTitle } else { "huya_$vid" }
+    $uploader = [string](Get-Prop $info "uploader" "未知")
+    $uploadDate = [string](Get-Prop $info "upload_date" "")
+    $durationVal = Get-Prop $info "duration" $null
+    $durationSec = if ($null -ne $durationVal) { [double]$durationVal } else { 0.0 }
+    $durationStr = if ($durationSec -gt 0) { Format-Span $durationSec } else { "未知" }
+
+    $formats = @(Get-Prop $info "formats" @())
+    $fmt = $formats | Where-Object { (Get-Prop $_ "format_id" "") -eq $Quality } | Select-Object -First 1
+    if (-not $fmt) {
+        $fmt = $formats | Select-Object -Last 1
+    }
+    if (-not $fmt -or [string]::IsNullOrWhiteSpace((Get-Prop $fmt "url" ""))) {
+        throw "未能从视频元数据中获取到可用播放流。"
+    }
+
+    $chosenFmtId = [string](Get-Prop $fmt "format_id" $Quality)
+    $chosenRes = [string](Get-Prop $fmt "resolution" "未知")
+    $fmtSummary = ($formats | ForEach-Object {
+        $fid = [string](Get-Prop $_ "format_id" "?")
+        $fres = [string](Get-Prop $_ "resolution" "?")
+        if ($fid -eq $chosenFmtId) { "*${fid}(${fres})*" } else { "${fid}(${fres})" }
+    }) -join ", "
+
+    $origUrl = [string](Get-Prop $fmt "url" "")
+    $origHost = ([System.Uri]$origUrl).Host
+    $streamUrl = $origUrl
+    if (-not $NoAliCdn) {
+        $streamUrl = $streamUrl -replace '://videotx-platform\.cdn\.huya\.com/', '://videoal-platform.cdn.huya.com/'
+    }
+    $cdnHost = ([System.Uri]$streamUrl).Host
+
+    $safeTitle = ($title -replace '[\\/:*?"<>|]', '_').Trim()
+    if ([string]::IsNullOrWhiteSpace($safeTitle)) {
+        $safeTitle = "huya_$vid"
+    }
+
+    $rawTs    = Join-Path $resolvedOutDir "huya_$vid.raw.ts"
+    $tmpMp4   = Join-Path $resolvedOutDir "huya_$vid.tmp.mp4"
+    $finalMp4 = Join-Path $resolvedOutDir "$safeTitle [$vid].mp4"
+
+    $partFiles = @(Get-ChildItem -LiteralPath $resolvedOutDir -Filter "huya_$vid.raw.ts.part*" -ErrorAction SilentlyContinue)
+    $partBytes = if ($partFiles.Count -gt 0) { ($partFiles | Measure-Object -Property Length -Sum).Sum } else { 0 }
+
+    Write-Host ("[{0}] [1/4] 解析完成 (耗时 {1:N2}s)：" -f (Get-NowStamp), $sw1.Elapsed.TotalSeconds) -ForegroundColor Green
+    Write-Host ("  视频标题 : {0} (ID: {1})" -f $title, $vid)
+    Write-Host ("  主播/UP  : {0}{1}" -f $uploader, $(if ($uploadDate) { " | 上传日期: $uploadDate" } else { "" }))
+    Write-Host ("  视频时长 : {0} ({1:N0}s) | 选用画质: {2} ({3})" -f $durationStr, $durationSec, $chosenFmtId, $chosenRes)
+    Write-Host ("  可用格式 : {0}" -f $fmtSummary)
+    Write-Host ("  流节点   : {0}{1}" -f $cdnHost, $(if ($origHost -ne $cdnHost) { " (已从 $origHost 切换)" } else { "" }))
+    if ($partFiles.Count -gt 0) {
+        Write-Host ("  断点缓存 : 发现 {0} 个残余分片文件，已缓存 {1}，将自动续传" -f $partFiles.Count, (Format-Size $partBytes)) -ForegroundColor Yellow
+    }
+    Write-Host ("  最终输出 : {0}" -f $finalMp4)
+
+    if ($DryRun) {
+        Write-Host "[DryRun] 工具与路径校验：" -ForegroundColor Yellow
+        Write-Host "  yt-dlp : $YtDlp"
+        Write-Host "  gpac   : $Gpac"
+        Write-Host "  mp4box : $Mp4Box"
+        Write-Host "  tempTs : $rawTs"
+        Write-Host "  tempMp4: $tmpMp4"
+        Write-Host "  stream : $streamUrl"
+        exit 0
+    }
+
+    # ---------------- 阶段 2/4：HLS 并发下载 ----------------
+    $currentStage = "2/4 下载 HLS 分片"
+    $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host ("[{0}] [2/4] 开始下载 HLS 分片（{1} 线程并发，每秒刷新实时进度）..." -f (Get-NowStamp), $Threads) -ForegroundColor Cyan
+
+    $dlArgs = $ytBaseArgs + @(
+        "-N", $Threads,
+        "--retries", "15",
+        "--fragment-retries", "15",
+        "--retry-sleep", "fragment:1",
+        "--newline",
+        "--progress-delta", "1",
+        "--console-title",
+        "--progress-template", "download:HYPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+        "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - HuyaDL",
+        "-o", $rawTs,
+        $streamUrl
+    )
+    if ($VerboseLog) {
+        $dlArgs = @("-v") + $dlArgs
+    }
+
+    $prevUnbuf = $env:PYTHONUNBUFFERED
+    $prevIoEnc = $env:PYTHONIOENCODING
+    $env:PYTHONUNBUFFERED = "1"
+    $env:PYTHONIOENCODING = "utf-8"
+
+    try {
+        & $YtDlp @dlArgs | ForEach-Object {
+            $line = [string]$_
+            if ($line.StartsWith("HYPROG|")) {
+                $parts = $line.Split("|")
+                if ($parts.Count -ge 10) {
+                    $status   = $parts[1]
+                    $dlBytes  = Try-Double $parts[2]
+                    $totExact = Try-Double $parts[3]
+                    $totEst   = Try-Double $parts[4]
+                    $spd      = Try-Double $parts[5]
+                    $elapsed  = Try-Double $parts[6]
+                    $eta      = Try-Double $parts[7]
+                    $fragIdx  = Try-Int $parts[8]
+                    $fragCnt  = Try-Int $parts[9]
+
+                    $isEst = $false
+                    $totBytes = $null
+                    if ($null -ne $totExact -and $totExact -gt 0) {
+                        $totBytes = $totExact
+                    } elseif ($null -ne $totEst -and $totEst -gt 0) {
+                        $totBytes = $totEst
+                        $isEst = $true
+                    }
+
+                    $pct = 0.0
+                    $pctText = " --.-%"
+                    if ($null -ne $dlBytes -and $null -ne $totBytes -and $totBytes -gt 0) {
+                        $pct = [math]::Min(100.0, ($dlBytes / $totBytes) * 100.0)
+                        $pctText = ("{0,5:N1}%" -f $pct)
+                    }
+                    $bar = Get-ProgressBar -Percent $pct -Width 20
+
+                    $dlText = if ($null -ne $dlBytes) { Format-Size $dlBytes } else { "--" }
+                    $totText = if ($null -ne $totBytes) { ($(if ($isEst) { "~" } else { "" }) + (Format-Size $totBytes)) } else { "未知" }
+                    $remText = if ($null -ne $dlBytes -and $null -ne $totBytes -and $totBytes -ge $dlBytes) { Format-Size ($totBytes - $dlBytes) } else { "--" }
+
+                    $fragText = ""
+                    if ($null -ne $fragCnt -and $fragCnt -gt 0 -and $null -ne $fragIdx) {
+                        $fragRem = [math]::Max(0, $fragCnt - $fragIdx)
+                        $fragText = (" | 分片 {0}/{1}(剩{2})" -f $fragIdx, $fragCnt, $fragRem)
+                    }
+
+                    $instSpdText = if ($null -ne $spd -and $spd -gt 0) {
+                        ("{0}({1:N1}Mbps)" -f (Format-Speed $spd), ($spd * 8.0 / 1000000.0))
+                    } else {
+                        "计算中"
+                    }
+
+                    $avgSpdText = if ($null -ne $dlBytes -and $null -ne $elapsed -and $elapsed -ge 1.0) {
+                        Format-Speed ($dlBytes / $elapsed)
+                    } else {
+                        "--"
+                    }
+
+                    $elapsedText = if ($null -ne $elapsed) { Format-Span $elapsed } else { Format-Span $sw2.Elapsed.TotalSeconds }
+                    $etaText = if ($null -ne $eta -and $eta -ge 0) {
+                        $finishWall = (Get-Date).AddSeconds($eta).ToString("HH:mm:ss")
+                        ("{0}(预计{1})" -f (Format-Span $eta), $finishWall)
+                    } elseif ($status -eq "finished") {
+                        "00:00:00"
+                    } else {
+                        "计算中"
+                    }
+
+                    Write-Host ("[{0}] {1} {2}{3} | {4} / {5} (余{6}) | 瞬时 {7} 均速 {8} | 已用 {9} 剩余 {10}" -f `
+                        (Get-NowStamp), $bar, $pctText, $fragText, $dlText, $totText, $remText, $instSpdText, $avgSpdText, $elapsedText, $etaText)
+
+                    Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - HuyaDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
+                }
+            } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
+                if ($line -match 'Retrying') {
+                    $retryCount++
+                    Write-Host ("[{0}] [重试 #{1}] {2}" -f (Get-NowStamp), $retryCount, $line) -ForegroundColor Yellow
+                } elseif ($line -match '^WARNING:') {
+                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor Yellow
+                } elseif ($line -match '^ERROR:') {
+                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor Red
+                } elseif ($line -match '^\[(hlsnative|info|generic)\]') {
+                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor DarkCyan
+                } else {
+                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line)
+                }
+            }
+        }
+    } finally {
+        $env:PYTHONUNBUFFERED = $prevUnbuf
+        $env:PYTHONIOENCODING = $prevIoEnc
+    }
+
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $rawTs)) {
+        throw "下载失败或未完成（EXIT=$LASTEXITCODE）。若保留有 .part 文件，重新运行相同命令可断点续传。"
+    }
+    $sw2.Stop()
+    $stageTimes["下载分片"] = $sw2.Elapsed.TotalSeconds
+
+    $tsSize = (Get-Item -LiteralPath $rawTs).Length
+    $avgDlSpeed = if ($sw2.Elapsed.TotalSeconds -gt 0) { [double]$tsSize / $sw2.Elapsed.TotalSeconds } else { 0.0 }
+    Write-Host ("[{0}] [2/4] 下载完成：文件大小 {1} ({2:N0} bytes) | 耗时 {3} | 全程均速 {4} ({5:N1} Mbps) | 重试次数 {6}" -f `
+        (Get-NowStamp), (Format-Size $tsSize), $tsSize, (Format-Span $sw2.Elapsed.TotalSeconds), (Format-Speed $avgDlSpeed), ($avgDlSpeed * 8.0 / 1000000.0), $retryCount) -ForegroundColor Green
+
+    # ---------------- 阶段 3/4：GPAC 无损封装 ----------------
+    $currentStage = "3/4 GPAC 无损封装 MP4"
+    if (Test-Path -LiteralPath $tmpMp4) {
+        Remove-Item -LiteralPath $tmpMp4 -Force
+    }
+    $sw3 = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host ("[{0}] [3/4] 正在使用 GPAC 无损转封装为 Fast-Start MP4（不重编码，输出实时封装进度）..." -f (Get-NowStamp)) -ForegroundColor Cyan
+    Set-ConsoleTitleSafe "封装 MP4 中... - HuyaDL"
+
+    & $Gpac -r=mp4mx -i $rawTs -o "${tmpMp4}:store=fstart"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpMp4)) {
+        throw "GPAC 封装失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
+    }
+    $sw3.Stop()
+    $stageTimes["无损封装"] = $sw3.Elapsed.TotalSeconds
+
+    $mp4Size = (Get-Item -LiteralPath $tmpMp4).Length
+    if ($mp4Size -le 0) {
+        throw "封装后的 MP4 文件大小为 0，原始 TS 已保留在: $rawTs"
+    }
+    $remuxSpeed = if ($sw3.Elapsed.TotalSeconds -gt 0) { [double]$tsSize / $sw3.Elapsed.TotalSeconds } else { 0.0 }
+    $ratioPct = if ($tsSize -gt 0) { ($mp4Size / [double]$tsSize) * 100.0 } else { 100.0 }
+    Write-Host ("[{0}] [3/4] 封装完成：TS {1} -> MP4 {2} ({3:N1}%，去除 TS 包头开销) | 耗时 {4} | 处理速度 {5}" -f `
+        (Get-NowStamp), (Format-Size $tsSize), (Format-Size $mp4Size), $ratioPct, (Format-Span $sw3.Elapsed.TotalSeconds), (Format-Speed $remuxSpeed)) -ForegroundColor Green
+
+    # ---------------- 阶段 4/4：MP4Box 校验与收尾 ----------------
+    $currentStage = "4/4 校验轨道与清理收尾"
+    $sw4 = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host ("[{0}] [4/4] 正在使用 MP4Box 校验音视频轨道与 Fast-Start 结构..." -f (Get-NowStamp)) -ForegroundColor Cyan
+
+    $mp4InfoLines = @(& $Mp4Box -info $tmpMp4)
+    if ($LASTEXITCODE -ne 0) {
+        throw "MP4Box 校验失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
+    }
+
+    $infoHighlights = @($mp4InfoLines | Where-Object {
+        $_ -match 'Movie Info|Duration|Progressive|Track \d+ Info|Media Duration|Media Type|AVC/H264 Video|MPEG-4 Audio'
+    })
+    foreach ($hl in $infoHighlights) {
+        Write-Host ("  {0}" -f $hl.Trim()) -ForegroundColor DarkGray
+    }
+    if ($VerboseLog) {
+        Write-Host "--- MP4Box 完整输出 ---" -ForegroundColor DarkGray
+        $mp4InfoLines | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+    }
+
+    Move-Item -LiteralPath $tmpMp4 -Destination $finalMp4 -Force
+    $cleanedText = "已保留原始 TS ($rawTs)"
+    if (-not $KeepTs) {
+        Remove-Item -LiteralPath $rawTs -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath "$rawTs.ytdl" -Force -ErrorAction SilentlyContinue
+        $cleanedText = "已清理临时 TS，释放空间 $(Format-Size $tsSize)"
+    }
+    $sw4.Stop()
+    $stageTimes["校验收尾"] = $sw4.Elapsed.TotalSeconds
+    $totalWatch.Stop()
+
+    $finalSize = (Get-Item -LiteralPath $finalMp4).Length
+    $freeBytesEnd = Get-FreeDriveBytes $resolvedOutDir
+
+    Write-Host "========================================================================" -ForegroundColor Green
+    Write-Host ("[{0}] 全部完成！" -f (Get-NowStamp)) -ForegroundColor Green
+    Write-Host ("  输出文件 : {0}" -f $finalMp4)
+    Write-Host ("  文件大小 : {0} ({1:N0} bytes)" -f (Format-Size $finalSize), $finalSize)
+    Write-Host ("  画质时长 : {0} ({1}) | {2}" -f $chosenFmtId, $chosenRes, $durationStr)
+    Write-Host ("  分阶段耗时: 解析 {0:N1}s | 下载 {1} | 封装 {2:N1}s | 校验 {3:N1}s | 总计 {4}" -f `
+        $stageTimes["解析元数据"], (Format-Span $stageTimes["下载分片"]), $stageTimes["无损封装"], $stageTimes["校验收尾"], (Format-Span $totalWatch.Elapsed.TotalSeconds))
+    Write-Host ("  下载统计 : 全程均速 {0} ({1:N1} Mbps) | 重试 {2} 次" -f (Format-Speed $avgDlSpeed), ($avgDlSpeed * 8.0 / 1000000.0), $retryCount)
+    Write-Host ("  磁盘状态 : {0}{1}" -f $cleanedText, $(if ($null -ne $freeBytesEnd) { " | 剩余可用 $(Format-Size $freeBytesEnd)" } else { "" }))
+    Write-Host "========================================================================" -ForegroundColor Green
+    Set-ConsoleTitleSafe ("完成: {0} ({1}) - HuyaDL" -f $safeTitle, (Format-Size $finalSize))
+} catch {
+    $totalWatch.Stop()
+    Write-Host ""
+    Write-Host ("[{0}] [失败] 阶段 [{1}] 出错（已运行 {2}）：{3}" -f (Get-NowStamp), $currentStage, (Format-Span $totalWatch.Elapsed.TotalSeconds), $_.Exception.Message) -ForegroundColor Red
+    if (-not [string]::IsNullOrWhiteSpace($rawTs)) {
+        $dir = Split-Path -Parent $rawTs
+        $leaf = Split-Path -Leaf $rawTs
+        $parts = @(Get-ChildItem -LiteralPath $dir -Filter "$leaf.part*" -ErrorAction SilentlyContinue)
+        if ($parts.Count -gt 0) {
+            $pBytes = ($parts | Measure-Object -Property Length -Sum).Sum
+            Write-Host ("  已保留 {0} 个断点缓存文件（共 {1}），直接重新执行相同命令即可继续下载。" -f $parts.Count, (Format-Size $pBytes)) -ForegroundColor Yellow
+        }
+    }
+    if ($currentStage -like "2/4*" -and [string]::IsNullOrWhiteSpace($Proxy)) {
+        Write-Host '  提示：若当前网络直连虎牙 CDN 超时或严重限速，可尝试附加代理参数：-Proxy "http://127.0.0.1:7890"' -ForegroundColor Yellow
+    }
+    Set-ConsoleTitleSafe "下载失败 - HuyaDL"
+    exit 1
 }
-
-Write-Host "[1/4] 解析虎牙视频信息: $Url" -ForegroundColor Cyan
-# liveapi.huya.com 通常直连更快；若直连失败且配置了代理，则自动回退到代理重试
-$jsonRaw = & $YtDlp --no-update -j $Url 2>$null
-if (($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) -and -not [string]::IsNullOrWhiteSpace($Proxy)) {
-    Write-Host "直连解析失败，尝试通过代理 $Proxy 解析..." -ForegroundColor Yellow
-    $jsonRaw = & $YtDlp @ytBaseArgs -j $Url
-}
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) {
-    throw "解析视频信息失败（EXIT=$LASTEXITCODE）。请检查 URL 或网络连接。"
-}
-
-$info = ($jsonRaw -join "`n") | ConvertFrom-Json
-$vid = [string]$info.id
-$title = if (-not [string]::IsNullOrWhiteSpace($info.title)) { [string]$info.title } else { "huya_$vid" }
-$uploader = if ($info.uploader) { [string]$info.uploader } else { "未知" }
-$durationSec = if ($info.duration) { [int][math]::Round([double]$info.duration) } else { 0 }
-$durationStr = if ($durationSec -gt 0) { [TimeSpan]::FromSeconds($durationSec).ToString("hh\:mm\:ss") } else { "未知" }
-
-$fmt = $info.formats | Where-Object { $_.format_id -eq $Quality } | Select-Object -First 1
-if (-not $fmt) {
-    $fmt = $info.formats | Select-Object -Last 1
-}
-if (-not $fmt -or [string]::IsNullOrWhiteSpace($fmt.url)) {
-    throw "未能从视频元数据中获取到可用播放流。"
-}
-
-$streamUrl = [string]$fmt.url
-if (-not $NoAliCdn) {
-    $streamUrl = $streamUrl -replace '://videotx-platform\.cdn\.huya\.com/', '://videoal-platform.cdn.huya.com/'
-}
-$cdnHost = ([System.Uri]$streamUrl).Host
-
-$safeTitle = ($title -replace '[\\/:*?"<>|]', '_').Trim()
-if ([string]::IsNullOrWhiteSpace($safeTitle)) {
-    $safeTitle = "huya_$vid"
-}
-
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$resolvedOutDir = (Resolve-Path -LiteralPath $OutDir).Path
-$rawTs    = Join-Path $resolvedOutDir "huya_$vid.raw.ts"
-$tmpMp4   = Join-Path $resolvedOutDir "huya_$vid.tmp.mp4"
-$finalMp4 = Join-Path $resolvedOutDir "$safeTitle [$vid].mp4"
-
-Write-Host ("标题: {0} | 主播: {1} | 时长: {2} | 画质: {3} ({4})" -f $title, $uploader, $durationStr, $fmt.format_id, $fmt.resolution) -ForegroundColor Green
-Write-Host ("CDN 节点: {0} | 代理: {1}" -f $cdnHost, $(if ($Proxy) { $Proxy } else { "直连" })) -ForegroundColor DarkCyan
-Write-Host ("输出文件: {0}" -f $finalMp4) -ForegroundColor DarkCyan
-
-if ($DryRun) {
-    Write-Host "[DryRun] 工具与路径校验：" -ForegroundColor Yellow
-    Write-Host "  yt-dlp : $YtDlp"
-    Write-Host "  gpac   : $Gpac"
-    Write-Host "  mp4box : $Mp4Box"
-    Write-Host "  tempTs : $rawTs"
-    Write-Host "  tempMp4: $tmpMp4"
-    Write-Host "  stream : $streamUrl"
-    exit 0
-}
-
-Write-Host "[2/4] 下载 HLS 分片 ($Threads 线程并发)..." -ForegroundColor Cyan
-$dlArgs = $ytBaseArgs + @(
-    "-N", $Threads,
-    "--retries", "15",
-    "--fragment-retries", "15",
-    "--retry-sleep", "fragment:1",
-    "--newline",
-    "--progress-delta", "5",
-    "-o", $rawTs,
-    $streamUrl
-)
-& $YtDlp @dlArgs
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $rawTs)) {
-    throw "下载失败或未完成（EXIT=$LASTEXITCODE）。若保留有 .part 文件，重新运行相同命令可断点续传。"
-}
-$tsSize = (Get-Item -LiteralPath $rawTs).Length
-Write-Host ("TS 下载完成: {0:N2} GiB ({1} bytes)" -f ($tsSize / 1GB), $tsSize) -ForegroundColor Green
-
-if (Test-Path -LiteralPath $tmpMp4) {
-    Remove-Item -LiteralPath $tmpMp4 -Force
-}
-
-Write-Host "[3/4] 使用 GPAC 无损封装为 Fast-Start MP4..." -ForegroundColor Cyan
-& $Gpac -i $rawTs -o "${tmpMp4}:store=fstart"
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpMp4)) {
-    throw "GPAC 封装失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
-}
-
-Write-Host "[4/4] 使用 MP4Box 校验音视频轨道并输出最终文件..." -ForegroundColor Cyan
-& $Mp4Box -info $tmpMp4
-if ($LASTEXITCODE -ne 0) {
-    throw "MP4Box 校验失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
-}
-$mp4Size = (Get-Item -LiteralPath $tmpMp4).Length
-if ($mp4Size -le 0) {
-    throw "封装后的 MP4 文件大小为 0，原始 TS 已保留在: $rawTs"
-}
-
-Move-Item -LiteralPath $tmpMp4 -Destination $finalMp4 -Force
-if (-not $KeepTs) {
-    Remove-Item -LiteralPath $rawTs -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath "$rawTs.ytdl" -Force -ErrorAction SilentlyContinue
-}
-
-$finalSize = (Get-Item -LiteralPath $finalMp4).Length
-Write-Host ("全部完成！文件: {0} ({1:N2} GiB / {2} bytes)" -f $finalMp4, ($finalSize / 1GB), $finalSize) -ForegroundColor Green

@@ -27,4 +27,10 @@ if "%PROXY%"=="" (
 ) else (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\huya_dl.ps1" -Url "%URL%" -Quality "%QUALITY%" -Proxy "%PROXY%"
 )
-exit /b %ERRORLEVEL%
+
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo [download.bat] 任务异常结束，退出码: %RC%
+)
+exit /b %RC%
