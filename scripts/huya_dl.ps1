@@ -27,6 +27,8 @@ param(
 
     [switch]$DryRun,
 
+    [switch]$NoDialog,
+
     [switch]$VerboseLog
 )
 
@@ -140,6 +142,129 @@ function Get-DefaultDownloadsDir {
     return (Join-Path $env:USERPROFILE 'Downloads')
 }
 
+function Select-OutputFolder {
+    param(
+        [string]$InitialDir,
+        [string]$Title = "选择虎牙视频保存目录"
+    )
+    if (-not ('ModernFolderPicker' -as [type])) {
+        $cs = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class ModernFolderPicker {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog {}
+
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOpenDialog {
+        [PreserveSig] uint Show([In] IntPtr hwndOwner);
+        void SetFileTypes();
+        void SetFileTypeIndex([In] uint iFileType);
+        void GetFileTypeIndex(out uint piFileType);
+        void Advise();
+        void Unadvise();
+        void SetOptions([In] uint fos);
+        void GetOptions(out uint pfos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem ppsi);
+        void GetCurrentSelection(out IShellItem ppsi);
+        void SetFileName([In, MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+        void SetTitle([In, MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([In, MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel([In, MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+        void GetResult(out IShellItem ppsi);
+        void AddPlace(IShellItem psi, int alignment);
+        void SetDefaultExtension([In, MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+        void Close(int hr);
+        void SetClientGuid();
+        void ClearClientData();
+        void SetFilter([MarshalAs(UnmanagedType.Interface)] IntPtr pFilter);
+        void GetResults([MarshalAs(UnmanagedType.Interface)] out IntPtr ppenum);
+        void GetSelectedItems([MarshalAs(UnmanagedType.Interface)] out IntPtr ppsai);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler();
+        void GetParent();
+        void GetDisplayName([In] uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+        void GetAttributes();
+        void Compare();
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    private static extern void SHCreateItemFromParsingName(
+        [In] string pszPath, [In] IntPtr pbc, [In] ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetConsoleWindow();
+
+    public static string PickFolder(string title, string initialDir) {
+        var dlg = (IFileOpenDialog)new FileOpenDialog();
+        try {
+            uint options;
+            dlg.GetOptions(out options);
+            // FOS_PICKFOLDERS (0x20) | FOS_FORCEFILESYSTEM (0x40) | FOS_PATHMUSTEXIST (0x800)
+            dlg.SetOptions(options | 0x00000020 | 0x00000040 | 0x00000800);
+            if (!string.IsNullOrEmpty(title)) dlg.SetTitle(title);
+            if (!string.IsNullOrEmpty(initialDir)) {
+                try {
+                    Guid iid = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+                    IShellItem folder;
+                    SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref iid, out folder);
+                    dlg.SetFolder(folder);
+                } catch {}
+            }
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) {
+                IntPtr consoleHwnd = GetConsoleWindow();
+                if (consoleHwnd != IntPtr.Zero && IsWindowVisible(consoleHwnd)) {
+                    hwnd = consoleHwnd;
+                }
+            }
+            uint hr = dlg.Show(hwnd);
+            if (hr == 0x800704C7) return null; // ERROR_CANCELLED
+            if (hr != 0) Marshal.ThrowExceptionForHR((int)hr);
+            IShellItem item;
+            dlg.GetResult(out item);
+            string path;
+            item.GetDisplayName(0x80058000, out path); // SIGDN_FILESYSPATH
+            return path;
+        } finally {
+            Marshal.ReleaseComObject(dlg);
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $cs -Language CSharp
+    }
+
+    try {
+        return [ModernFolderPicker]::PickFolder($Title, $InitialDir)
+    } catch {
+        Add-Type -AssemblyName System.Windows.Forms
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description = $Title
+        if (-not [string]::IsNullOrWhiteSpace($InitialDir) -and (Test-Path -LiteralPath $InitialDir)) {
+            $fb.SelectedPath = $InitialDir
+        }
+        $res = $fb.ShowDialog()
+        if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $fb.SelectedPath
+        }
+        return $null
+    }
+}
+
 function Resolve-ToolPath {
     param(
         [string]$BundledRelativePath,
@@ -170,8 +295,23 @@ try {
     $ytVer = (& $YtDlp --version | Select-Object -First 1)
     if ([string]::IsNullOrWhiteSpace($ytVer)) { $ytVer = "未知" } else { $ytVer = $ytVer.Trim() }
 
+    $wouldPromptDir = $false
     if ([string]::IsNullOrWhiteSpace($OutDir)) {
-        $OutDir = Get-DefaultDownloadsDir
+        $defaultDownloads = Get-DefaultDownloadsDir
+        if ($DryRun -or $NoDialog -or (-not [Environment]::UserInteractive)) {
+            $OutDir = $defaultDownloads
+            if ($DryRun -and (-not $NoDialog) -and [Environment]::UserInteractive) {
+                $wouldPromptDir = $true
+            }
+        } else {
+            Write-Host ("[{0}] 未指定保存目录，正在打开文件夹选择窗口（默认定位到 {1}）..." -f (Get-NowStamp), $defaultDownloads) -ForegroundColor Cyan
+            $pickedDir = Select-OutputFolder -InitialDir $defaultDownloads -Title "选择虎牙视频保存目录"
+            if ([string]::IsNullOrWhiteSpace($pickedDir)) {
+                Write-Host ("[{0}] 用户取消了保存目录选择，下载已终止。" -f (Get-NowStamp)) -ForegroundColor Yellow
+                exit 0
+            }
+            $OutDir = $pickedDir
+        }
     }
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $resolvedOutDir = (Resolve-Path -LiteralPath $OutDir).Path
@@ -186,7 +326,8 @@ try {
     Write-Host ("[{0}] 虎牙视频便携下载工具 启动 ({1})" -f (Get-NowStamp), (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
     Write-Host ("  目标链接 : {0}" -f $Url)
     Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | CDN优选: {3}" -f $Quality, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $(if ($NoAliCdn) { "关闭" } else { "开启(阿里云优先)" }))
-    Write-Host ("  输出目录 : {0}{1}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }))
+    $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
+    Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
     Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
     if ($VerboseLog) {
         Write-Host ("  工具路径 : yt-dlp={0}" -f $YtDlp) -ForegroundColor DarkGray
