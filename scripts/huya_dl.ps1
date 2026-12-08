@@ -2,8 +2,9 @@
 .SYNOPSIS
     虎牙视频无损下载与 MP4 封装脚本
 .DESCRIPTION
-    使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动优选阿里云 CDN 节点
-    并支持本地代理加速下载，完成后无损封装为 Fast-Start 标准 MP4。
+    使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动优选阿里云 CDN 节点，
+    默认直连下载（如本地网络对虎牙 CDN 限速或超时，可按需通过 -Proxy 指定代理），
+    完成后无损封装为 Fast-Start 标准 MP4。
 #>
 [CmdletBinding()]
 param(
@@ -13,7 +14,7 @@ param(
     [ValidateSet("1080P", "720P", "360P")]
     [string]$Quality = "1080P",
 
-    [string]$Proxy = "http://127.0.0.1:7890",
+    [string]$Proxy = "",
 
     [string]$OutDir = "$env:USERPROFILE\Downloads",
 
