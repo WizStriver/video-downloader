@@ -9,15 +9,20 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true, Position = 0)]
-    [string]$Url,
+    [Parameter(Position = 0)]
+    [Alias("u")]
+    [string]$Url = "",
 
+    [Alias("q")]
     [string]$Quality = "",
 
+    [Alias("p")]
     [string]$Proxy = "",
 
+    [Alias("o")]
     [string]$OutDir = "",
 
+    [Alias("t")]
     [int]$Threads = 24,
 
     [switch]$KeepTs,
@@ -29,7 +34,14 @@ param(
 
     [switch]$NoDialog,
 
-    [switch]$VerboseLog
+    [Alias("v")]
+    [switch]$VerboseLog,
+
+    [Alias("h")]
+    [switch]$Help,
+
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -446,6 +458,133 @@ function Resolve-SelectedFormat {
     }
 }
 
+function Show-Usage {
+    Write-Host "用法:" -ForegroundColor Cyan
+    Write-Host "  download.bat <视频URL> [任意组合的命名参数或简写]"
+    Write-Host '  .\scripts\download.ps1 -Url <视频URL> [参数...]'
+    Write-Host ""
+    Write-Host "常用参数（顺序任意，可只传一个或自由组合）:" -ForegroundColor Cyan
+    Write-Host "  -u, --url <URL>          视频链接（也可直接裸传，无需写 -u）"
+    Write-Host "  -o, --out <目录>         保存目录（不传时默认弹出 Windows 文件夹选择窗口）"
+    Write-Host "  -q, --quality <画质>     分辨率或格式ID（如 1080P/720P/4K/best；不传时查询后手动选择）"
+    Write-Host "  -p, --proxy <地址>       代理地址，如 http://127.0.0.1:7890（默认直连）"
+    Write-Host "  -t, --threads <数量>     并发下载线程数（默认 24）"
+    Write-Host "  --no-dialog              禁止一切交互弹窗（自动使用系统“下载”目录 + 最高画质）"
+    Write-Host "  --keep-ts                HLS 封装完成后保留原始 .raw.ts 文件"
+    Write-Host "  --no-cdn-optimize        禁用平台适配器的 CDN 节点优选"
+    Write-Host "  --dry-run                演习模式：只解析信息与流地址，不弹窗、不下载"
+    Write-Host "  -v, --verbose            输出详细调试日志与完整 MP4Box 信息"
+    Write-Host "  -h, --help, /?           显示本帮助信息"
+    Write-Host ""
+    Write-Host "说明:" -ForegroundColor Cyan
+    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)，其他 yt-dlp 支持平台自动走通用模式"
+    Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Threads / -NoDialog / -DryRun 等）"
+    Write-Host "  - 也兼容裸传位置参数（目录 / 常见画质简写 / 代理地址）"
+    Write-Host ""
+    Write-Host "示例:" -ForegroundColor Cyan
+    Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html"'
+    Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P'
+    Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -o "D:\Videos"'
+    Write-Host '  download.bat -p "http://127.0.0.1:7890" -t 16 "https://www.huya.com/video/play/1234567890.html"'
+    Write-Host '  download.bat --quality=720P --out "D:\Videos" --no-dialog "https://www.huya.com/video/play/1234567890.html"'
+}
+
+function Parse-CliTokens {
+    $tokens = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($script:Url) -and ($script:Url.StartsWith("--") -or $script:Url -eq "/?")) {
+        $tokens.Add($script:Url)
+        $script:Url = ""
+    }
+    foreach ($a in $script:ExtraArgs) {
+        if ($null -ne $a) {
+            $tokens.Add([string]$a)
+        }
+    }
+
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $tok = $tokens[$i]
+        if ([string]::IsNullOrWhiteSpace($tok)) { continue }
+
+        if ($tok -match '^(--[a-zA-Z0-9-]+)=(.*)$') {
+            $flag = $Matches[1].ToLowerInvariant()
+            $val  = $Matches[2]
+            switch ($flag) {
+                "--url"     { $script:Url = $val; break }
+                "--out"     { $script:OutDir = $val; break }
+                "--outdir"  { $script:OutDir = $val; break }
+                "--quality" { $script:Quality = $val; break }
+                "--proxy"   { $script:Proxy = $val; break }
+                "--threads" {
+                    $tv = Try-Int $val
+                    if ($null -eq $tv -or $tv -lt 1) { throw "无效的线程数: '$val'" }
+                    $script:Threads = $tv
+                    break
+                }
+                default { throw "未知参数: $tok（运行 -h 查看帮助）" }
+            }
+            continue
+        }
+
+        $low = $tok.ToLowerInvariant()
+        switch ($low) {
+            "--help"            { $script:Help = $true; continue }
+            "/?"                { $script:Help = $true; continue }
+            "--dry-run"         { $script:DryRun = $true; continue }
+            "--no-dialog"       { $script:NoDialog = $true; continue }
+            "--keep-ts"         { $script:KeepTs = $true; continue }
+            "--no-cdn-optimize" { $script:NoCdnOptimize = $true; continue }
+            "--no-ali-cdn"      { $script:NoCdnOptimize = $true; continue }
+            "--verbose"         { $script:VerboseLog = $true; continue }
+            "--url" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:Url = $tokens[$i]; continue
+            }
+            "--out" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:OutDir = $tokens[$i]; continue
+            }
+            "--outdir" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:OutDir = $tokens[$i]; continue
+            }
+            "--quality" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:Quality = $tokens[$i]; continue
+            }
+            "--proxy" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:Proxy = $tokens[$i]; continue
+            }
+            "--threads" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++
+                $tv = Try-Int $tokens[$i]
+                if ($null -eq $tv -or $tv -lt 1) { throw "无效的线程数: '$($tokens[$i])'" }
+                $script:Threads = $tv
+                continue
+            }
+            default {
+                if ($tok.StartsWith("-")) {
+                    throw "未知参数: $tok（运行 -h 查看帮助）"
+                }
+                if ($tok -match '^(?i)(1080P|720P|480P|360P|1440P|2K|2160P|4K|best)$' -and [string]::IsNullOrWhiteSpace($script:Quality)) {
+                    $script:Quality = $tok
+                } elseif ($tok -match '^(?i)(https?|socks4|socks5)://') {
+                    if ([string]::IsNullOrWhiteSpace($script:Url)) {
+                        $script:Url = $tok
+                    } elseif ([string]::IsNullOrWhiteSpace($script:Proxy)) {
+                        $script:Proxy = $tok
+                    }
+                } elseif ([string]::IsNullOrWhiteSpace($script:OutDir)) {
+                    $script:OutDir = $tok
+                } else {
+                    throw "无法识别的额外参数: '$tok'（运行 -h 查看帮助）"
+                }
+            }
+        }
+    }
+}
+
 function Resolve-ToolPath {
     param(
         [string]$BundledRelativePath,
@@ -470,6 +609,25 @@ $retryCount = 0
 $adapter = $null
 
 try {
+    try {
+        Parse-CliTokens
+    } catch {
+        Write-Host ("错误: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-Host "运行 download.bat -h 查看参数说明。" -ForegroundColor Yellow
+        exit 1
+    }
+
+    if ($Help) {
+        Show-Usage
+        exit 0
+    }
+    if ([string]::IsNullOrWhiteSpace($Url)) {
+        Show-Usage
+        exit 1
+    }
+
+    $isVerbose = [bool]$VerboseLog -or $PSBoundParameters.ContainsKey('Verbose')
+
     $YtDlp  = Resolve-ToolPath -BundledRelativePath "tools\yt-dlp\yt-dlp.exe" -CommandName "yt-dlp"
     $Gpac   = Resolve-ToolPath -BundledRelativePath "tools\gpac\gpac.exe"     -CommandName "gpac"
     $Mp4Box = Resolve-ToolPath -BundledRelativePath "tools\gpac\mp4box.exe"   -CommandName "mp4box"
@@ -528,7 +686,7 @@ try {
     $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
     Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
     Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
-    if ($VerboseLog) {
+    if ($isVerbose) {
         Write-Host ("  工具路径 : yt-dlp={0}" -f $YtDlp) -ForegroundColor DarkGray
         Write-Host ("             gpac  ={0}" -f $Gpac) -ForegroundColor DarkGray
         Write-Host ("             mp4box={0}" -f $Mp4Box) -ForegroundColor DarkGray
@@ -652,7 +810,7 @@ try {
         "-o", $tempDownloadPath,
         $streamUrl
     )
-    if ($VerboseLog) {
+    if ($isVerbose) {
         $dlArgs = @("-v") + $dlArgs
     }
 
@@ -810,7 +968,7 @@ try {
         foreach ($hl in $infoHighlights) {
             Write-Host ("  {0}" -f $hl.Trim()) -ForegroundColor DarkGray
         }
-        if ($VerboseLog) {
+        if ($isVerbose) {
             Write-Host "--- MP4Box 完整输出 ---" -ForegroundColor DarkGray
             $mp4InfoLines | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
         }

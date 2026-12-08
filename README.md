@@ -6,7 +6,7 @@
 
 ```text
 video-downloader/
-├── download.bat                # CMD 一键入口
+├── download.bat                # CMD 一键入口（透传所有命名/位置参数）
 ├── downloads/                  # 预留本地下载目录（已忽略媒体文件）
 ├── scripts/
 │   ├── download.ps1            # 统一多平台下载、进度展示、无损封装与校验入口
@@ -30,54 +30,57 @@ video-downloader/
 
 ## 快速开始
 
-### 方式一：命令行一键下载（默认直连，未传目录/分辨率时自动提示选择）
+### 方式一：命令行一键调用（任意顺序、任意组合传参）
+
+`download.bat` 支持**命名参数（短参 / 长参 / PowerShell 参数）**以及**传统位置简写**，只传一个或任意组合都可以：
 
 ```bat
-:: 查看帮助
+:: 查看完整参数说明
 download.bat -h
 
-:: 最简用法：弹窗选择保存目录 + 查询可用分辨率后手动选择
+:: 最简用法：只传链接（弹窗选目录 + 查询分辨率后手动选择）
 download.bat "https://www.huya.com/video/play/1234567890.html"
 
-:: 直接传目录参数（跳过目录弹窗，仍会列出可选分辨率供手动选择）
-download.bat "https://www.huya.com/video/play/1234567890.html" "D:\Videos"
+:: 只指定分辨率（仍弹窗选目录）
+download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P
 
-:: 指定目录 + 分辨率（跳过全部交互；支持 1080P / 720P / 480P / 360P / 2K / 4K / best）
+:: 只指定保存目录（仍列出可选分辨率供手动选择）
+download.bat "https://www.huya.com/video/play/1234567890.html" -o "D:\Videos"
+
+:: 任意顺序组合：例如代理 + 线程数 + 无交互 + 链接放最后
+download.bat -p "http://127.0.0.1:7890" -t 16 --no-dialog "https://www.huya.com/video/play/1234567890.html"
+
+:: GNU 长参数 = 赋值写法也支持
+download.bat --quality=720P --out "D:\Videos" --dry-run "https://www.huya.com/video/play/1234567890.html"
+
+:: 也兼容裸传位置简写
 download.bat "https://www.huya.com/video/play/1234567890.html" "D:\Videos" 720P
-
-:: 弹窗选目录 + 指定分辨率 + 代理（当本地网络直连 CDN 限速/超时时按需使用）
-download.bat "https://www.huya.com/video/play/1234567890.html" 1080P "http://127.0.0.1:7890"
 ```
 
-### 方式二：PowerShell 高级参数调用
+### 方式二：PowerShell 直接调用
 
 ```powershell
-# 未指定 -OutDir / -Quality 时：弹窗选目录 + 查询分辨率列表后手动选择
-.\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html"
-
-# 跳过全部交互弹窗，直接保存到 Windows 系统“下载”文件夹（shell:Downloads）+ 最高画质
-.\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -NoDialog
-
-# 自定义输出目录、分辨率、并发数与详细日志（如本地网络被限速，可按需加上 -Proxy）
-.\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -Quality 1080P -OutDir ".\downloads" -Threads 24 -VerboseLog
-
-# 仅校验工具、解析可选分辨率与流地址，不实际下载
-.\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -DryRun
+.\scripts\download.ps1 -Url "https://www.huya.com/video/play/1234567890.html" -q 720P -o ".\downloads" -t 16 -v
 ```
 
-常用参数说明：
-- `-OutDir`：保存目录。**不传时默认弹出 Windows 文件夹选择窗口**（起始目录自动定位到系统 `shell:Downloads`）；传入目录则直接保存，不再弹窗。
-- `-Quality`：目标画质/分辨率。**不传时自动查询 `yt-dlp` 返回的所有可用分辨率列表并提示输入序号选择**（直接回车默认选最高画质 `[1]`）；传入例如 `1080P`、`720P`、`4K`、`best` 则直接匹配下载。
-- `-NoDialog`：禁止一切交互提示（适合无人值守/批处理，未传 `-OutDir` 时用 `shell:Downloads`，未传 `-Quality` 时自动选最高画质）。
-- `-Proxy`：可选代理地址，默认为空（直连，无需代理）。若所在网络直连视频 CDN 超时或被限速，可手动传入例如 `-Proxy "http://127.0.0.1:7890"`。
-- `-Threads`：并发下载线程数，默认 `24`。
-- `-KeepTs`：HLS 封装完成后保留原始 `.raw.ts` 文件。
-- `-NoCdnOptimize`（兼容旧别名 `-NoAliCdn`）：禁用平台适配器对流地址的 CDN 节点优化。
-- `-DryRun`：演习模式，只输出工具路径、可选分辨率与流地址（不弹窗、不下载）。
-- `-VerboseLog`：输出更详细的诊断信息（工具完整路径、`yt-dlp -v` 日志与 `mp4box -info` 完整文本）。
+### 全部参数一览
+
+| 短参 / 长参 / PowerShell 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `-u`, `--url`, `-Url` | 视频链接（也可直接裸传，位置任意） | 必填 |
+| `-o`, `--out`, `--outdir`, `-OutDir` | 保存目录 | 未传时弹窗选择（起始为 `shell:Downloads`） |
+| `-q`, `--quality`, `-Quality` | 分辨率或格式 ID（如 `1080P`/`720P`/`4K`/`best`） | 未传时查询后手动选择 |
+| `-p`, `--proxy`, `-Proxy` | 代理地址（如 `http://127.0.0.1:7890`） | 空（直连） |
+| `-t`, `--threads`, `-Threads` | 并发下载线程数 | `24` |
+| `--no-dialog`, `-NoDialog` | 禁止弹窗与交互提示（使用 `shell:Downloads` + 最高画质） | 关闭 |
+| `--keep-ts`, `-KeepTs` | HLS 封装完成后保留原始 `.raw.ts` | 关闭 |
+| `--no-cdn-optimize`, `-NoCdnOptimize` | 禁用平台适配器 CDN 优化（兼容别名 `-NoAliCdn`） | 关闭 |
+| `--dry-run`, `-DryRun` | 演习模式：只解析信息与流地址，不弹窗、不下载 | 关闭 |
+| `-v`, `--verbose`, `-VerboseLog` | 输出工具完整路径、`yt-dlp -v` 与完整 `mp4box -info` | 关闭 |
+| `-h`, `--help`, `/?`, `-Help` | 显示帮助信息 | - |
 
 ## 实时进度与封装说明
 
 1. **实时进度与分阶段统计**：实时输出带时间戳的进度条、分片计数、瞬时/全程均速（`MiB/s` 与 `Mbps`）、ETA 与预计完成时刻、GPAC 封装进度与各阶段耗时汇总。
-2. **为什么默认直连且保留 `-Proxy` 选项**：常规网络下直接连接即可正常下载，无需代理；若在受限/办公网络遇到直连超时或限速，按需传入 `-Proxy` 即可。
+2. **为什么默认直连且保留 `-Proxy` 选项**：常规网络下直接连接即可正常下载，无需代理；若在受限/办公网络遇到直连超时或限速，按需传入 `-p "http://127.0.0.1:7890"` 即可。
 3. **GPAC 无损封装**：对于 HLS（`.m3u8`）分片流，先以 ASCII 临时文件名下载原始 `.ts`，再通过 `gpac -r=mp4mx -i ... -o ...:store=fstart` 无损转封装为 Fast-Start 标准 MP4（不重编码），经 `mp4box -info` 校验音视频轨道无误后重命名并清理临时文件。
