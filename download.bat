@@ -2,7 +2,11 @@
 chcp 65001 >nul
 setlocal
 
-:: 虎牙视频下载一键入口
+:: 多平台视频下载一键入口
+:: 用法:
+::   download.bat <视频URL> [保存目录] [画质] [代理地址]
+::   未传保存目录时，将自动弹出 Windows 文件夹选择窗口。
+
 if "%~1"=="" goto :usage
 
 set "URL=%~1"
@@ -20,20 +24,20 @@ if defined OUTDIR call :fix_outdir
 
 if defined OUTDIR goto :run_with_dir
 if defined PROXY goto :run_nodir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\huya_dl.ps1" -Url "%URL%" -Quality "%QUALITY%" %FLAGS%
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -Quality "%QUALITY%" %FLAGS%
 goto :done
 
 :run_nodir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\huya_dl.ps1" -Url "%URL%" -Quality "%QUALITY%" -Proxy "%PROXY%" %FLAGS%
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -Quality "%QUALITY%" -Proxy "%PROXY%" %FLAGS%
 goto :done
 
 :run_with_dir
 if defined PROXY goto :run_dir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\huya_dl.ps1" -Url "%URL%" -OutDir "%OUTDIR%" -Quality "%QUALITY%" %FLAGS%
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -OutDir "%OUTDIR%" -Quality "%QUALITY%" %FLAGS%
 goto :done
 
 :run_dir_proxy
-powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\huya_dl.ps1" -Url "%URL%" -OutDir "%OUTDIR%" -Quality "%QUALITY%" -Proxy "%PROXY%" %FLAGS%
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0scripts\download.ps1" -Url "%URL%" -OutDir "%OUTDIR%" -Quality "%QUALITY%" -Proxy "%PROXY%" %FLAGS%
 goto :done
 
 :done
@@ -91,9 +95,10 @@ goto :eof
 
 :usage
 echo 用法:
-echo   %~nx0 ^<虎牙视频URL^> [保存目录] [1080P^|720P^|360P] [代理地址]
+echo   %~nx0 ^<视频URL^> [保存目录] [1080P^|720P^|360P] [代理地址]
 echo.
 echo 说明:
+echo   - 目前内置专属优化平台: 虎牙 (Huya)，其他 yt-dlp 支持平台自动走通用模式
 echo   - 不传 [保存目录] 时，会弹出 Windows 文件夹选择窗口（默认定位到系统“下载”文件夹）
 echo   - 后面的参数顺序可灵活传入（画质 / 目录 / 代理会自动识别）
 echo.

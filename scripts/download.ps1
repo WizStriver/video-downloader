@@ -1,18 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    虎牙视频无损下载与 MP4 封装脚本
+    多平台视频无损下载与 MP4 封装脚本
 .DESCRIPTION
-    使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动优选阿里云 CDN 节点，
-    默认直连下载（如本地网络对虎牙 CDN 限速或超时，可按需通过 -Proxy 指定代理），
-    提供分阶段计时、实时秒级进度条、分片计数、瞬时/均速与预计完成时间等详细进度，
-    完成后无损封装为 Fast-Start 标准 MP4。
+    使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动识别平台并加载
+    scripts\platforms\*.ps1 平台适配规则（目前已内置虎牙，其他站点走通用模式）。
+    默认直连下载，未指定目录时弹出 Windows 文件夹选择窗口，提供分阶段计时、
+    实时秒级进度条、分片计数、瞬时/均速与预计完成时间，完成后无损封装为 Fast-Start MP4。
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$Url,
 
-    [ValidateSet("1080P", "720P", "360P")]
     [string]$Quality = "1080P",
 
     [string]$Proxy = "",
@@ -23,7 +22,8 @@ param(
 
     [switch]$KeepTs,
 
-    [switch]$NoAliCdn,
+    [Alias("NoAliCdn")]
+    [switch]$NoCdnOptimize,
 
     [switch]$DryRun,
 
@@ -145,7 +145,7 @@ function Get-DefaultDownloadsDir {
 function Select-OutputFolder {
     param(
         [string]$InitialDir,
-        [string]$Title = "选择虎牙视频保存目录"
+        [string]$Title = "选择视频保存目录"
     )
     if (-not ('ModernFolderPicker' -as [type])) {
         $cs = @'
@@ -265,6 +265,41 @@ public static class ModernFolderPicker {
     }
 }
 
+function Resolve-PlatformAdapter {
+    param(
+        [string]$TargetUrl,
+        [string]$PlatformsDir
+    )
+    $loadedNames = New-Object System.Collections.Generic.List[string]
+    $matched = $null
+    if (Test-Path -LiteralPath $PlatformsDir) {
+        $files = @(Get-ChildItem -LiteralPath $PlatformsDir -Filter "*.ps1" | Sort-Object Name)
+        foreach ($f in $files) {
+            $item = & $f.FullName
+            if ($item -is [hashtable] -and $item.ContainsKey("Name") -and $item.ContainsKey("Match")) {
+                $loadedNames.Add([string]$item["DisplayName"])
+                if ($null -eq $matched -and (& $item["Match"] $TargetUrl)) {
+                    $matched = $item
+                }
+            }
+        }
+    }
+    if ($null -eq $matched) {
+        $matched = @{
+            Name                 = "video"
+            DisplayName          = "通用平台 (Generic)"
+            PreferDirectMetadata = $false
+            OptimizeLabel        = "默认"
+            OptimizeStreamUrl    = { param([string]$StreamUrl, [bool]$DisableOptimize) return $StreamUrl }
+            ProxyHint            = ""
+        }
+    }
+    return @{
+        Adapter     = $matched
+        LoadedNames = @($loadedNames)
+    }
+}
+
 function Resolve-ToolPath {
     param(
         [string]$BundledRelativePath,
@@ -284,13 +319,20 @@ function Resolve-ToolPath {
 $totalWatch = [System.Diagnostics.Stopwatch]::StartNew()
 $stageTimes = [ordered]@{}
 $currentStage = "初始化"
-$rawTs = $null
+$tempDownloadPath = $null
 $retryCount = 0
+$adapter = $null
 
 try {
     $YtDlp  = Resolve-ToolPath -BundledRelativePath "tools\yt-dlp\yt-dlp.exe" -CommandName "yt-dlp"
     $Gpac   = Resolve-ToolPath -BundledRelativePath "tools\gpac\gpac.exe"     -CommandName "gpac"
     $Mp4Box = Resolve-ToolPath -BundledRelativePath "tools\gpac\mp4box.exe"   -CommandName "mp4box"
+
+    $platformCtx = Resolve-PlatformAdapter -TargetUrl $Url -PlatformsDir (Join-Path $PSScriptRoot "platforms")
+    $adapter = $platformCtx["Adapter"]
+    $loadedAdapters = $platformCtx["LoadedNames"]
+    $platformName = [string]$adapter["Name"]
+    $platformDisplay = [string]$adapter["DisplayName"]
 
     $ytVer = (& $YtDlp --version | Select-Object -First 1)
     if ([string]::IsNullOrWhiteSpace($ytVer)) { $ytVer = "未知" } else { $ytVer = $ytVer.Trim() }
@@ -305,7 +347,7 @@ try {
             }
         } else {
             Write-Host ("[{0}] 未指定保存目录，正在打开文件夹选择窗口（默认定位到 {1}）..." -f (Get-NowStamp), $defaultDownloads) -ForegroundColor Cyan
-            $pickedDir = Select-OutputFolder -InitialDir $defaultDownloads -Title "选择虎牙视频保存目录"
+            $pickedDir = Select-OutputFolder -InitialDir $defaultDownloads -Title "选择视频保存目录"
             if ([string]::IsNullOrWhiteSpace($pickedDir)) {
                 Write-Host ("[{0}] 用户取消了保存目录选择，下载已终止。" -f (Get-NowStamp)) -ForegroundColor Yellow
                 exit 0
@@ -322,10 +364,14 @@ try {
         $ytBaseArgs += @("--proxy", $Proxy.Trim())
     }
 
+    $optStatus = if ($NoCdnOptimize) { "关闭" } else { "开启($($adapter["OptimizeLabel"]))" }
+    $loadedText = if ($loadedAdapters.Count -gt 0) { $loadedAdapters -join ", " } else { "仅通用模式" }
+
     Write-Host "========================================================================" -ForegroundColor DarkCyan
-    Write-Host ("[{0}] 虎牙视频便携下载工具 启动 ({1})" -f (Get-NowStamp), (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
+    Write-Host ("[{0}] 通用视频便携下载工具 (Video Downloader) 启动 ({1})" -f (Get-NowStamp), (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
+    Write-Host ("  识别平台 : {0} (已加载专属适配: {1})" -f $platformDisplay, $loadedText)
     Write-Host ("  目标链接 : {0}" -f $Url)
-    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | CDN优选: {3}" -f $Quality, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $(if ($NoAliCdn) { "关闭" } else { "开启(阿里云优先)" }))
+    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | 流优化: {3}" -f $Quality, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $optStatus)
     $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
     Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
     Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
@@ -339,12 +385,16 @@ try {
     # ---------------- 阶段 1/4：解析视频元数据 ----------------
     $currentStage = "1/4 解析视频元数据"
     $sw1 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host ("[{0}] [1/4] 正在请求虎牙接口解析视频元数据..." -f (Get-NowStamp)) -ForegroundColor Cyan
+    Write-Host ("[{0}] [1/4] 正在请求 [{1}] 接口解析视频元数据..." -f (Get-NowStamp), $platformDisplay) -ForegroundColor Cyan
 
-    # liveapi.huya.com 通常直连更快；若直连失败且配置了代理，则自动回退到代理重试
-    $jsonRaw = & $YtDlp --no-update -j $Url 2>$null
-    if (($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) -and -not [string]::IsNullOrWhiteSpace($Proxy)) {
-        Write-Host ("[{0}] [1/4] 直连解析失败，尝试通过代理 {1} 解析..." -f (Get-NowStamp), $Proxy.Trim()) -ForegroundColor Yellow
+    $jsonRaw = $null
+    if ($adapter["PreferDirectMetadata"]) {
+        $jsonRaw = & $YtDlp --no-update -j $Url 2>$null
+        if (($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) -and -not [string]::IsNullOrWhiteSpace($Proxy)) {
+            Write-Host ("[{0}] [1/4] 直连解析失败，尝试通过代理 {1} 解析..." -f (Get-NowStamp), $Proxy.Trim()) -ForegroundColor Yellow
+            $jsonRaw = & $YtDlp @ytBaseArgs -j $Url
+        }
+    } else {
         $jsonRaw = & $YtDlp @ytBaseArgs -j $Url
     }
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) {
@@ -355,8 +405,9 @@ try {
 
     $info = ($jsonRaw -join "`n") | ConvertFrom-Json
     $vid = [string](Get-Prop $info "id" "unknown")
+    $extractor = [string](Get-Prop $info "extractor_key" $platformName)
     $rawTitle = [string](Get-Prop $info "title" "")
-    $title = if (-not [string]::IsNullOrWhiteSpace($rawTitle)) { $rawTitle } else { "huya_$vid" }
+    $title = if (-not [string]::IsNullOrWhiteSpace($rawTitle)) { $rawTitle } else { "${platformName}_$vid" }
     $uploader = [string](Get-Prop $info "uploader" "未知")
     $uploadDate = [string](Get-Prop $info "upload_date" "")
     $durationVal = Get-Prop $info "duration" $null
@@ -366,7 +417,7 @@ try {
     $formats = @(Get-Prop $info "formats" @())
     $fmt = $formats | Where-Object { (Get-Prop $_ "format_id" "") -eq $Quality } | Select-Object -First 1
     if (-not $fmt) {
-        $fmt = $formats | Select-Object -Last 1
+        $fmt = $formats | Where-Object { -not [string]::IsNullOrWhiteSpace((Get-Prop $_ "url" "")) } | Select-Object -Last 1
     }
     if (-not $fmt -or [string]::IsNullOrWhiteSpace((Get-Prop $fmt "url" ""))) {
         throw "未能从视频元数据中获取到可用播放流。"
@@ -374,6 +425,10 @@ try {
 
     $chosenFmtId = [string](Get-Prop $fmt "format_id" $Quality)
     $chosenRes = [string](Get-Prop $fmt "resolution" "未知")
+    $chosenProto = [string](Get-Prop $fmt "protocol" "")
+    $chosenExt = [string](Get-Prop $fmt "ext" "mp4")
+    if ([string]::IsNullOrWhiteSpace($chosenExt)) { $chosenExt = "mp4" }
+
     $fmtSummary = ($formats | ForEach-Object {
         $fid = [string](Get-Prop $_ "format_id" "?")
         $fres = [string](Get-Prop $_ "resolution" "?")
@@ -382,50 +437,52 @@ try {
 
     $origUrl = [string](Get-Prop $fmt "url" "")
     $origHost = ([System.Uri]$origUrl).Host
-    $streamUrl = $origUrl
-    if (-not $NoAliCdn) {
-        $streamUrl = $streamUrl -replace '://videotx-platform\.cdn\.huya\.com/', '://videoal-platform.cdn.huya.com/'
-    }
+    $streamUrl = & $adapter["OptimizeStreamUrl"] $origUrl ([bool]$NoCdnOptimize)
     $cdnHost = ([System.Uri]$streamUrl).Host
+
+    $isHls = ($chosenProto -match 'm3u8') -or ($streamUrl -match '\.m3u8(\?|$)')
 
     $safeTitle = ($title -replace '[\\/:*?"<>|]', '_').Trim()
     if ([string]::IsNullOrWhiteSpace($safeTitle)) {
-        $safeTitle = "huya_$vid"
+        $safeTitle = "${platformName}_$vid"
     }
 
-    $rawTs    = Join-Path $resolvedOutDir "huya_$vid.raw.ts"
-    $tmpMp4   = Join-Path $resolvedOutDir "huya_$vid.tmp.mp4"
-    $finalMp4 = Join-Path $resolvedOutDir "$safeTitle [$vid].mp4"
+    $rawTs    = Join-Path $resolvedOutDir "${platformName}_$vid.raw.ts"
+    $tmpMp4   = Join-Path $resolvedOutDir "${platformName}_$vid.tmp.mp4"
+    $finalExt = if ($isHls -or $chosenExt -eq "mp4") { "mp4" } else { $chosenExt }
+    $finalOut = Join-Path $resolvedOutDir "$safeTitle [$vid].$finalExt"
+    $tempDownloadPath = if ($isHls) { $rawTs } elseif ($finalExt -eq "mp4") { $tmpMp4 } else { Join-Path $resolvedOutDir "${platformName}_$vid.tmp.$finalExt" }
 
-    $partFiles = @(Get-ChildItem -LiteralPath $resolvedOutDir -Filter "huya_$vid.raw.ts.part*" -ErrorAction SilentlyContinue)
+    $dlLeaf = Split-Path -Leaf $tempDownloadPath
+    $partFiles = @(Get-ChildItem -LiteralPath $resolvedOutDir -Filter "$dlLeaf.part*" -ErrorAction SilentlyContinue)
     $partBytes = if ($partFiles.Count -gt 0) { ($partFiles | Measure-Object -Property Length -Sum).Sum } else { 0 }
 
     Write-Host ("[{0}] [1/4] 解析完成 (耗时 {1:N2}s)：" -f (Get-NowStamp), $sw1.Elapsed.TotalSeconds) -ForegroundColor Green
-    Write-Host ("  视频标题 : {0} (ID: {1})" -f $title, $vid)
+    Write-Host ("  视频标题 : {0} (ID: {1} | 解析器: {2})" -f $title, $vid, $extractor)
     Write-Host ("  主播/UP  : {0}{1}" -f $uploader, $(if ($uploadDate) { " | 上传日期: $uploadDate" } else { "" }))
-    Write-Host ("  视频时长 : {0} ({1:N0}s) | 选用画质: {2} ({3})" -f $durationStr, $durationSec, $chosenFmtId, $chosenRes)
+    Write-Host ("  视频时长 : {0} ({1:N0}s) | 选用画质: {2} ({3}) | 协议: {4}" -f $durationStr, $durationSec, $chosenFmtId, $chosenRes, $(if ($isHls) { "HLS(m3u8)" } else { $chosenProto }))
     Write-Host ("  可用格式 : {0}" -f $fmtSummary)
     Write-Host ("  流节点   : {0}{1}" -f $cdnHost, $(if ($origHost -ne $cdnHost) { " (已从 $origHost 切换)" } else { "" }))
     if ($partFiles.Count -gt 0) {
         Write-Host ("  断点缓存 : 发现 {0} 个残余分片文件，已缓存 {1}，将自动续传" -f $partFiles.Count, (Format-Size $partBytes)) -ForegroundColor Yellow
     }
-    Write-Host ("  最终输出 : {0}" -f $finalMp4)
+    Write-Host ("  最终输出 : {0}" -f $finalOut)
 
     if ($DryRun) {
         Write-Host "[DryRun] 工具与路径校验：" -ForegroundColor Yellow
         Write-Host "  yt-dlp : $YtDlp"
         Write-Host "  gpac   : $Gpac"
         Write-Host "  mp4box : $Mp4Box"
-        Write-Host "  tempTs : $rawTs"
+        Write-Host "  tempDl : $tempDownloadPath"
         Write-Host "  tempMp4: $tmpMp4"
         Write-Host "  stream : $streamUrl"
         exit 0
     }
 
-    # ---------------- 阶段 2/4：HLS 并发下载 ----------------
-    $currentStage = "2/4 下载 HLS 分片"
+    # ---------------- 阶段 2/4：并发下载 ----------------
+    $currentStage = "2/4 下载视频流"
     $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host ("[{0}] [2/4] 开始下载 HLS 分片（{1} 线程并发，每秒刷新实时进度）..." -f (Get-NowStamp), $Threads) -ForegroundColor Cyan
+    Write-Host ("[{0}] [2/4] 开始下载视频流（{1} 线程并发，每秒刷新实时进度）..." -f (Get-NowStamp), $Threads) -ForegroundColor Cyan
 
     $dlArgs = $ytBaseArgs + @(
         "-N", $Threads,
@@ -435,9 +492,9 @@ try {
         "--newline",
         "--progress-delta", "1",
         "--console-title",
-        "--progress-template", "download:HYPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
-        "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - HuyaDL",
-        "-o", $rawTs,
+        "--progress-template", "download:VPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+        "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - VideoDL",
+        "-o", $tempDownloadPath,
         $streamUrl
     )
     if ($VerboseLog) {
@@ -452,7 +509,7 @@ try {
     try {
         & $YtDlp @dlArgs | ForEach-Object {
             $line = [string]$_
-            if ($line.StartsWith("HYPROG|")) {
+            if ($line.StartsWith("VPROG|")) {
                 $parts = $line.Split("|")
                 if ($parts.Count -ge 10) {
                     $status   = $parts[1]
@@ -517,7 +574,7 @@ try {
                     Write-Host ("[{0}] {1} {2}{3} | {4} / {5} (余{6}) | 瞬时 {7} 均速 {8} | 已用 {9} 剩余 {10}" -f `
                         (Get-NowStamp), $bar, $pctText, $fragText, $dlText, $totText, $remText, $instSpdText, $avgSpdText, $elapsedText, $etaText)
 
-                    Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - HuyaDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
+                    Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - VideoDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
                 }
             } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
                 if ($line -match 'Retrying') {
@@ -539,104 +596,116 @@ try {
         $env:PYTHONIOENCODING = $prevIoEnc
     }
 
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $rawTs)) {
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tempDownloadPath)) {
         throw "下载失败或未完成（EXIT=$LASTEXITCODE）。若保留有 .part 文件，重新运行相同命令可断点续传。"
     }
     $sw2.Stop()
-    $stageTimes["下载分片"] = $sw2.Elapsed.TotalSeconds
+    $stageTimes["下载流"] = $sw2.Elapsed.TotalSeconds
 
-    $tsSize = (Get-Item -LiteralPath $rawTs).Length
-    $avgDlSpeed = if ($sw2.Elapsed.TotalSeconds -gt 0) { [double]$tsSize / $sw2.Elapsed.TotalSeconds } else { 0.0 }
+    $dlFileSize = (Get-Item -LiteralPath $tempDownloadPath).Length
+    $avgDlSpeed = if ($sw2.Elapsed.TotalSeconds -gt 0) { [double]$dlFileSize / $sw2.Elapsed.TotalSeconds } else { 0.0 }
     Write-Host ("[{0}] [2/4] 下载完成：文件大小 {1} ({2:N0} bytes) | 耗时 {3} | 全程均速 {4} ({5:N1} Mbps) | 重试次数 {6}" -f `
-        (Get-NowStamp), (Format-Size $tsSize), $tsSize, (Format-Span $sw2.Elapsed.TotalSeconds), (Format-Speed $avgDlSpeed), ($avgDlSpeed * 8.0 / 1000000.0), $retryCount) -ForegroundColor Green
+        (Get-NowStamp), (Format-Size $dlFileSize), $dlFileSize, (Format-Span $sw2.Elapsed.TotalSeconds), (Format-Speed $avgDlSpeed), ($avgDlSpeed * 8.0 / 1000000.0), $retryCount) -ForegroundColor Green
 
     # ---------------- 阶段 3/4：GPAC 无损封装 ----------------
     $currentStage = "3/4 GPAC 无损封装 MP4"
-    if (Test-Path -LiteralPath $tmpMp4) {
-        Remove-Item -LiteralPath $tmpMp4 -Force
-    }
     $sw3 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host ("[{0}] [3/4] 正在使用 GPAC 无损转封装为 Fast-Start MP4（不重编码，输出实时封装进度）..." -f (Get-NowStamp)) -ForegroundColor Cyan
-    Set-ConsoleTitleSafe "封装 MP4 中... - HuyaDL"
+    if ($isHls) {
+        if (Test-Path -LiteralPath $tmpMp4) {
+            Remove-Item -LiteralPath $tmpMp4 -Force
+        }
+        Write-Host ("[{0}] [3/4] 正在使用 GPAC 无损转封装为 Fast-Start MP4（不重编码，输出实时封装进度）..." -f (Get-NowStamp)) -ForegroundColor Cyan
+        Set-ConsoleTitleSafe "封装 MP4 中... - VideoDL"
 
-    & $Gpac -r=mp4mx -i $rawTs -o "${tmpMp4}:store=fstart"
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpMp4)) {
-        throw "GPAC 封装失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
+        & $Gpac -r=mp4mx -i $rawTs -o "${tmpMp4}:store=fstart"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpMp4)) {
+            throw "GPAC 封装失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
+        }
+        $sw3.Stop()
+        $stageTimes["无损封装"] = $sw3.Elapsed.TotalSeconds
+
+        $mp4Size = (Get-Item -LiteralPath $tmpMp4).Length
+        if ($mp4Size -le 0) {
+            throw "封装后的 MP4 文件大小为 0，原始 TS 已保留在: $rawTs"
+        }
+        $remuxSpeed = if ($sw3.Elapsed.TotalSeconds -gt 0) { [double]$dlFileSize / $sw3.Elapsed.TotalSeconds } else { 0.0 }
+        $ratioPct = if ($dlFileSize -gt 0) { ($mp4Size / [double]$dlFileSize) * 100.0 } else { 100.0 }
+        Write-Host ("[{0}] [3/4] 封装完成：TS {1} -> MP4 {2} ({3:N1}%，去除 TS 包头开销) | 耗时 {4} | 处理速度 {5}" -f `
+            (Get-NowStamp), (Format-Size $dlFileSize), (Format-Size $mp4Size), $ratioPct, (Format-Span $sw3.Elapsed.TotalSeconds), (Format-Speed $remuxSpeed)) -ForegroundColor Green
+    } else {
+        $sw3.Stop()
+        $stageTimes["无损封装"] = 0.0
+        Write-Host ("[{0}] [3/4] 非 HLS 流（{1}），跳过 TS 转封装阶段。" -f (Get-NowStamp), $finalExt) -ForegroundColor DarkCyan
     }
-    $sw3.Stop()
-    $stageTimes["无损封装"] = $sw3.Elapsed.TotalSeconds
 
-    $mp4Size = (Get-Item -LiteralPath $tmpMp4).Length
-    if ($mp4Size -le 0) {
-        throw "封装后的 MP4 文件大小为 0，原始 TS 已保留在: $rawTs"
-    }
-    $remuxSpeed = if ($sw3.Elapsed.TotalSeconds -gt 0) { [double]$tsSize / $sw3.Elapsed.TotalSeconds } else { 0.0 }
-    $ratioPct = if ($tsSize -gt 0) { ($mp4Size / [double]$tsSize) * 100.0 } else { 100.0 }
-    Write-Host ("[{0}] [3/4] 封装完成：TS {1} -> MP4 {2} ({3:N1}%，去除 TS 包头开销) | 耗时 {4} | 处理速度 {5}" -f `
-        (Get-NowStamp), (Format-Size $tsSize), (Format-Size $mp4Size), $ratioPct, (Format-Span $sw3.Elapsed.TotalSeconds), (Format-Speed $remuxSpeed)) -ForegroundColor Green
-
-    # ---------------- 阶段 4/4：MP4Box 校验与收尾 ----------------
+    # ---------------- 阶段 4/4：校验与收尾 ----------------
     $currentStage = "4/4 校验轨道与清理收尾"
     $sw4 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host ("[{0}] [4/4] 正在使用 MP4Box 校验音视频轨道与 Fast-Start 结构..." -f (Get-NowStamp)) -ForegroundColor Cyan
+    $targetToCheck = if ($isHls -or $finalExt -eq "mp4") { $tmpMp4 } else { $tempDownloadPath }
 
-    $mp4InfoLines = @(& $Mp4Box -info $tmpMp4)
-    if ($LASTEXITCODE -ne 0) {
-        throw "MP4Box 校验失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
+    if ($finalExt -eq "mp4") {
+        Write-Host ("[{0}] [4/4] 正在使用 MP4Box 校验音视频轨道与容器结构..." -f (Get-NowStamp)) -ForegroundColor Cyan
+        $mp4InfoLines = @(& $Mp4Box -info $targetToCheck)
+        if ($LASTEXITCODE -ne 0) {
+            throw "MP4Box 校验失败（EXIT=$LASTEXITCODE），临时文件已保留在: $tempDownloadPath"
+        }
+        $infoHighlights = @($mp4InfoLines | Where-Object {
+            $_ -match 'Movie Info|Duration|Progressive|Track \d+ Info|Media Duration|Media Type|AVC/H264 Video|MPEG-4 Audio'
+        })
+        foreach ($hl in $infoHighlights) {
+            Write-Host ("  {0}" -f $hl.Trim()) -ForegroundColor DarkGray
+        }
+        if ($VerboseLog) {
+            Write-Host "--- MP4Box 完整输出 ---" -ForegroundColor DarkGray
+            $mp4InfoLines | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+        }
     }
 
-    $infoHighlights = @($mp4InfoLines | Where-Object {
-        $_ -match 'Movie Info|Duration|Progressive|Track \d+ Info|Media Duration|Media Type|AVC/H264 Video|MPEG-4 Audio'
-    })
-    foreach ($hl in $infoHighlights) {
-        Write-Host ("  {0}" -f $hl.Trim()) -ForegroundColor DarkGray
-    }
-    if ($VerboseLog) {
-        Write-Host "--- MP4Box 完整输出 ---" -ForegroundColor DarkGray
-        $mp4InfoLines | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
-    }
-
-    Move-Item -LiteralPath $tmpMp4 -Destination $finalMp4 -Force
-    $cleanedText = "已保留原始 TS ($rawTs)"
-    if (-not $KeepTs) {
-        Remove-Item -LiteralPath $rawTs -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath "$rawTs.ytdl" -Force -ErrorAction SilentlyContinue
-        $cleanedText = "已清理临时 TS，释放空间 $(Format-Size $tsSize)"
+    Move-Item -LiteralPath $targetToCheck -Destination $finalOut -Force
+    $cleanedText = "无临时 TS 需清理"
+    if ($isHls) {
+        if (-not $KeepTs) {
+            Remove-Item -LiteralPath $rawTs -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "$rawTs.ytdl" -Force -ErrorAction SilentlyContinue
+            $cleanedText = "已清理临时 TS，释放空间 $(Format-Size $dlFileSize)"
+        } else {
+            $cleanedText = "已保留原始 TS ($rawTs)"
+        }
     }
     $sw4.Stop()
     $stageTimes["校验收尾"] = $sw4.Elapsed.TotalSeconds
     $totalWatch.Stop()
 
-    $finalSize = (Get-Item -LiteralPath $finalMp4).Length
+    $finalSize = (Get-Item -LiteralPath $finalOut).Length
     $freeBytesEnd = Get-FreeDriveBytes $resolvedOutDir
 
     Write-Host "========================================================================" -ForegroundColor Green
     Write-Host ("[{0}] 全部完成！" -f (Get-NowStamp)) -ForegroundColor Green
-    Write-Host ("  输出文件 : {0}" -f $finalMp4)
+    Write-Host ("  输出文件 : {0}" -f $finalOut)
     Write-Host ("  文件大小 : {0} ({1:N0} bytes)" -f (Format-Size $finalSize), $finalSize)
     Write-Host ("  画质时长 : {0} ({1}) | {2}" -f $chosenFmtId, $chosenRes, $durationStr)
     Write-Host ("  分阶段耗时: 解析 {0:N1}s | 下载 {1} | 封装 {2:N1}s | 校验 {3:N1}s | 总计 {4}" -f `
-        $stageTimes["解析元数据"], (Format-Span $stageTimes["下载分片"]), $stageTimes["无损封装"], $stageTimes["校验收尾"], (Format-Span $totalWatch.Elapsed.TotalSeconds))
+        $stageTimes["解析元数据"], (Format-Span $stageTimes["下载流"]), $stageTimes["无损封装"], $stageTimes["校验收尾"], (Format-Span $totalWatch.Elapsed.TotalSeconds))
     Write-Host ("  下载统计 : 全程均速 {0} ({1:N1} Mbps) | 重试 {2} 次" -f (Format-Speed $avgDlSpeed), ($avgDlSpeed * 8.0 / 1000000.0), $retryCount)
     Write-Host ("  磁盘状态 : {0}{1}" -f $cleanedText, $(if ($null -ne $freeBytesEnd) { " | 剩余可用 $(Format-Size $freeBytesEnd)" } else { "" }))
     Write-Host "========================================================================" -ForegroundColor Green
-    Set-ConsoleTitleSafe ("完成: {0} ({1}) - HuyaDL" -f $safeTitle, (Format-Size $finalSize))
+    Set-ConsoleTitleSafe ("完成: {0} ({1}) - VideoDL" -f $safeTitle, (Format-Size $finalSize))
 } catch {
     $totalWatch.Stop()
     Write-Host ""
     Write-Host ("[{0}] [失败] 阶段 [{1}] 出错（已运行 {2}）：{3}" -f (Get-NowStamp), $currentStage, (Format-Span $totalWatch.Elapsed.TotalSeconds), $_.Exception.Message) -ForegroundColor Red
-    if (-not [string]::IsNullOrWhiteSpace($rawTs)) {
-        $dir = Split-Path -Parent $rawTs
-        $leaf = Split-Path -Leaf $rawTs
+    if (-not [string]::IsNullOrWhiteSpace($tempDownloadPath)) {
+        $dir = Split-Path -Parent $tempDownloadPath
+        $leaf = Split-Path -Leaf $tempDownloadPath
         $parts = @(Get-ChildItem -LiteralPath $dir -Filter "$leaf.part*" -ErrorAction SilentlyContinue)
         if ($parts.Count -gt 0) {
             $pBytes = ($parts | Measure-Object -Property Length -Sum).Sum
             Write-Host ("  已保留 {0} 个断点缓存文件（共 {1}），直接重新执行相同命令即可继续下载。" -f $parts.Count, (Format-Size $pBytes)) -ForegroundColor Yellow
         }
     }
-    if ($currentStage -like "2/4*" -and [string]::IsNullOrWhiteSpace($Proxy)) {
-        Write-Host '  提示：若当前网络直连虎牙 CDN 超时或严重限速，可尝试附加代理参数：-Proxy "http://127.0.0.1:7890"' -ForegroundColor Yellow
+    if ($currentStage -like "2/4*" -and [string]::IsNullOrWhiteSpace($Proxy) -and $null -ne $adapter -and -not [string]::IsNullOrWhiteSpace([string]$adapter["ProxyHint"])) {
+        Write-Host ("  {0}" -f $adapter["ProxyHint"]) -ForegroundColor Yellow
     }
-    Set-ConsoleTitleSafe "下载失败 - HuyaDL"
+    Set-ConsoleTitleSafe "下载失败 - VideoDL"
     exit 1
 }
