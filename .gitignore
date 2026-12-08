@@ -1,0 +1,8 @@
+*.mp4
+*.ts
+*.part
+*.ytdl
+downloads/*
+!downloads/.gitkeep
+.DS_Store
+Thumbs.db
