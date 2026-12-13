@@ -119,6 +119,46 @@ function Get-ProgressBar {
     return ("[" + ("#" * $filled) + ("-" * $empty) + "]")
 }
 
+function Get-CharWidth {
+    param([char]$Ch)
+    $code = [int]$Ch
+    if (
+        ($code -ge 0x1100 -and $code -le 0x115F) -or
+        ($code -ge 0x2E80 -and $code -le 0xA4CF) -or
+        ($code -ge 0xAC00 -and $code -le 0xD7AF) -or
+        ($code -ge 0xF900 -and $code -le 0xFAFF) -or
+        ($code -ge 0xFE10 -and $code -le 0xFE6F) -or
+        ($code -ge 0xFF01 -and $code -le 0xFF60) -or
+        ($code -ge 0xFFE0 -and $code -le 0xFFE6)
+    ) {
+        return 2
+    }
+    return 1
+}
+
+function Fit-ConsoleLine {
+    param(
+        [AllowEmptyString()][string]$Text,
+        [int]$MaxCols = 79
+    )
+    if ($null -eq $Text) { $Text = "" }
+    if ($MaxCols -lt 1) { return "" }
+    $sb = [System.Text.StringBuilder]::new()
+    $cols = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $cw = Get-CharWidth -Ch $ch
+        if (($cols + $cw) -gt $MaxCols) {
+            break
+        }
+        [void]$sb.Append($ch)
+        $cols += $cw
+    }
+    if ($cols -lt $MaxCols) {
+        [void]$sb.Append((" " * ($MaxCols - $cols)))
+    }
+    return $sb.ToString()
+}
+
 function Get-FreeDriveBytes {
     param([string]$DirPath)
     try {
@@ -921,7 +961,20 @@ try {
     # ---------------- 阶段 2/4：并发下载 ----------------
     $currentStage = "2/4 下载视频流"
     $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host ("[{0}] [2/4] 开始下载视频流（{1} 线程并发，每秒刷新实时进度）..." -f (Get-NowStamp), $Threads) -ForegroundColor Cyan
+
+    $canInPlace = $false
+    if ((-not [Console]::IsOutputRedirected) -and (-not $isVerbose)) {
+        try {
+            if ([Console]::WindowWidth -ge 40) {
+                $canInPlace = $true
+            }
+        } catch {
+            $canInPlace = $false
+        }
+    }
+
+    $refreshHint = if ($canInPlace) { "原位刷新实时进度" } else { "滚动输出实时进度" }
+    Write-Host ("[{0}] [2/4] 开始下载视频流（{1} 线程并发，{2}）..." -f (Get-NowStamp), $Threads, $refreshHint) -ForegroundColor Cyan
 
     $dlArgs = $ytBaseArgs + @(
         "-N", $Threads,
@@ -929,7 +982,7 @@ try {
         "--fragment-retries", "15",
         "--retry-sleep", "fragment:1",
         "--newline",
-        "--progress-delta", "1",
+        "--progress-delta", "0.5",
         "--console-title",
         "--progress-template", "download:VPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
         "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - VideoDL",
@@ -940,14 +993,47 @@ try {
         $dlArgs = @("-v") + $dlArgs
     }
 
+    $script:inPlaceActive = $false
+
+    function Clear-InPlaceProgress {
+        if (-not $script:inPlaceActive) { return }
+        $winW = 80
+        try { $winW = [Console]::WindowWidth } catch {}
+        $maxCols = [math]::Max(39, $winW - 1)
+        $blank = " " * $maxCols
+        $topRow = [math]::Max(0, [Console]::CursorTop - 1)
+        [Console]::SetCursorPosition(0, $topRow)
+        [Console]::Write($blank + [Environment]::NewLine + $blank)
+        [Console]::SetCursorPosition(0, $topRow)
+        $script:inPlaceActive = $false
+    }
+
+    function Write-InPlaceProgress {
+        param([string]$Line1, [string]$Line2)
+        $winW = 80
+        try { $winW = [Console]::WindowWidth } catch {}
+        $maxCols = [math]::Max(39, $winW - 1)
+        $out1 = Fit-ConsoleLine -Text $Line1 -MaxCols $maxCols
+        $out2 = Fit-ConsoleLine -Text $Line2 -MaxCols $maxCols
+        if ($script:inPlaceActive) {
+            $topRow = [math]::Max(0, [Console]::CursorTop - 1)
+            [Console]::SetCursorPosition(0, $topRow)
+        }
+        [Console]::Write($out1 + [Environment]::NewLine + $out2)
+        $script:inPlaceActive = $true
+    }
+
     $prevUnbuf = $env:PYTHONUNBUFFERED
     $prevIoEnc = $env:PYTHONIOENCODING
+    $prevEap   = $ErrorActionPreference
     $env:PYTHONUNBUFFERED = "1"
     $env:PYTHONIOENCODING = "utf-8"
+    $ErrorActionPreference = "Continue"
 
     try {
-        & $YtDlp @dlArgs | ForEach-Object {
-            $line = [string]$_
+        & $YtDlp @dlArgs 2>&1 | ForEach-Object {
+            $isErrRec = ($_ -is [System.Management.Automation.ErrorRecord])
+            $line = if ($isErrRec) { $_.Exception.Message } else { [string]$_ }
             if ($line.StartsWith("VPROG|")) {
                 $parts = $line.Split("|")
                 if ($parts.Count -ge 10) {
@@ -1010,12 +1096,21 @@ try {
                         "计算中"
                     }
 
-                    Write-Host ("[{0}] {1} {2}{3} | {4} / {5} (余{6}) | 瞬时 {7} 均速 {8} | 已用 {9} 剩余 {10}" -f `
-                        (Get-NowStamp), $bar, $pctText, $fragText, $dlText, $totText, $remText, $instSpdText, $avgSpdText, $elapsedText, $etaText)
+                    $line1 = ("[{0}] {1} {2}{3} | {4} / {5} (余{6})" -f (Get-NowStamp), $bar, $pctText, $fragText, $dlText, $totText, $remText)
+                    $line2 = ("           瞬时 {0} | 均速 {1} | 已用 {2} | 剩余 {3}" -f $instSpdText, $avgSpdText, $elapsedText, $etaText)
+
+                    if ($canInPlace) {
+                        Write-InPlaceProgress -Line1 $line1 -Line2 $line2
+                    } else {
+                        Write-Host ("{0} | 瞬时 {1} 均速 {2} | 已用 {3} 剩余 {4}" -f $line1, $instSpdText, $avgSpdText, $elapsedText, $etaText)
+                    }
 
                     Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - VideoDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
                 }
             } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
+                if ($canInPlace) {
+                    Clear-InPlaceProgress
+                }
                 if ($line -match 'Retrying') {
                     $retryCount++
                     Write-Host ("[{0}] [重试 #{1}] {2}" -f (Get-NowStamp), $retryCount, $line) -ForegroundColor Yellow
@@ -1031,6 +1126,11 @@ try {
             }
         }
     } finally {
+        if ($script:inPlaceActive) {
+            [Console]::WriteLine()
+            $script:inPlaceActive = $false
+        }
+        $ErrorActionPreference = $prevEap
         $env:PYTHONUNBUFFERED = $prevUnbuf
         $env:PYTHONIOENCODING = $prevIoEnc
     }
