@@ -3,7 +3,7 @@
     多平台视频无损下载与 MP4 封装脚本
 .DESCRIPTION
     使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动识别平台并加载
-    scripts\platforms\*.ps1 平台适配规则（目前已内置虎牙，其他站点走通用模式）。
+    scripts\platforms\*.ps1 平台适配规则（目前已内置虎牙、X/Twitter，其他站点走通用模式）。
     默认直连下载，未指定目录时弹出 Windows 文件夹选择窗口，提供分阶段计时、
     实时秒级进度条、分片计数、瞬时/均速与预计完成时间，完成后无损封装为 Fast-Start MP4。
 #>
@@ -24,6 +24,11 @@ param(
 
     [Alias("t")]
     [int]$Threads = 24,
+
+    [Alias("c")]
+    [string]$Cookies = "",
+
+    [switch]$Direct,
 
     [switch]$KeepTs,
 
@@ -277,6 +282,61 @@ public static class ModernFolderPicker {
     }
 }
 
+function Get-AdapterFlag {
+    param(
+        [hashtable]$AdapterObj,
+        [string]$Key,
+        $Default = $false
+    )
+    if ($null -eq $AdapterObj -or -not $AdapterObj.ContainsKey($Key)) {
+        return $Default
+    }
+    return $AdapterObj[$Key]
+}
+
+function Find-LocalProxy {
+    foreach ($var in @("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")) {
+        $v = [Environment]::GetEnvironmentVariable($var)
+        if (-not [string]::IsNullOrWhiteSpace($v)) {
+            return $v.Trim()
+        }
+    }
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        $enabled = Get-Prop $reg 'ProxyEnable' 0
+        $srv = [string](Get-Prop $reg 'ProxyServer' '')
+        if ([int]$enabled -eq 1 -and -not [string]::IsNullOrWhiteSpace($srv)) {
+            $first = ($srv.Split(';') | Select-Object -First 1).Trim()
+            if ($first -match '^[a-zA-Z0-9]+=') {
+                $first = ($first -split '=', 2)[1].Trim()
+            }
+            if ($first -and $first -notmatch '^(?i)(https?|socks4|socks5)://') {
+                $first = "http://$first"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($first)) {
+                return $first
+            }
+        }
+    } catch {
+    }
+    foreach ($port in @(7890, 7897, 10809, 10808)) {
+        $tcp = $null
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $task = $tcp.ConnectAsync("127.0.0.1", $port)
+            if ($task.Wait(150) -and $tcp.Connected) {
+                return "http://127.0.0.1:$port"
+            }
+        } catch {
+        } finally {
+            if ($null -ne $tcp) {
+                try { $tcp.Dispose() } catch {}
+            }
+        }
+    }
+    return ""
+}
+
 function Resolve-PlatformAdapter {
     param(
         [string]$TargetUrl,
@@ -331,7 +391,10 @@ function Get-FormatHeight {
 }
 
 function Get-SelectableFormats {
-    param($RawFormats)
+    param(
+        $RawFormats,
+        [bool]$PreferMuxed = $false
+    )
     $withUrl = @($RawFormats | Where-Object {
         $u = [string](Get-Prop $_ "url" "")
         $ext = [string](Get-Prop $_ "ext" "")
@@ -343,6 +406,12 @@ function Get-SelectableFormats {
     }
     $videoOnly = @($withUrl | Where-Object { ([string](Get-Prop $_ "vcodec" "")) -ne "none" })
     $candidates = if ($videoOnly.Count -gt 0) { $videoOnly } else { $withUrl }
+    if ($PreferMuxed) {
+        $muxed = @($candidates | Where-Object { ([string](Get-Prop $_ "acodec" "")) -ne "none" })
+        if ($muxed.Count -gt 0) {
+            $candidates = $muxed
+        }
+    }
     return @($candidates | Sort-Object `
         @{ Expression = { Get-FormatHeight $_ }; Descending = $true }, `
         @{ Expression = { $t = Try-Double ([string](Get-Prop $_ "tbr" "")); if ($null -ne $t) { $t } else { 0.0 } }; Descending = $true }, `
@@ -467,24 +536,26 @@ function Show-Usage {
     Write-Host "  -u, --url <URL>          视频链接（也可直接裸传，无需写 -u）"
     Write-Host "  -o, --out <目录>         保存目录（不传时默认弹出 Windows 文件夹选择窗口）"
     Write-Host "  -q, --quality <画质>     分辨率或格式ID（如 1080P/720P/4K/best；不传时查询后手动选择）"
-    Write-Host "  -p, --proxy <地址>       代理地址，如 http://127.0.0.1:7890（默认直连）"
+    Write-Host "  -p, --proxy <地址>       代理地址，如 http://127.0.0.1:7890（虎牙默认直连，X 自动探测本地代理）"
+    Write-Host "  --direct                 强制直连，禁用本地代理自动探测"
+    Write-Host "  -c, --cookies <文件>     传入 cookies.txt（用于登录/年龄限制视频）"
     Write-Host "  -t, --threads <数量>     并发下载线程数（默认 24）"
     Write-Host "  --no-dialog              禁止一切交互弹窗（自动使用系统“下载”目录 + 最高画质）"
     Write-Host "  --keep-ts                HLS 封装完成后保留原始 .raw.ts 文件"
-    Write-Host "  --no-cdn-optimize        禁用平台适配器的 CDN 节点优选"
+    Write-Host "  --no-cdn-optimize        禁用平台适配器的 CDN/流优化"
     Write-Host "  --dry-run                演习模式：只解析信息与流地址，不弹窗、不下载"
     Write-Host "  -v, --verbose            输出详细调试日志与完整 MP4Box 信息"
     Write-Host "  -h, --help, /?           显示本帮助信息"
     Write-Host ""
     Write-Host "说明:" -ForegroundColor Cyan
-    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)，其他 yt-dlp 支持平台自动走通用模式"
-    Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Threads / -NoDialog / -DryRun 等）"
+    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter，其他 yt-dlp 支持平台自动走通用模式"
+    Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Cookies / -Direct / -NoDialog / -DryRun 等）"
     Write-Host "  - 也兼容裸传位置参数（目录 / 常见画质简写 / 代理地址）"
     Write-Host ""
     Write-Host "示例:" -ForegroundColor Cyan
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html"'
-    Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P'
-    Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -o "D:\Videos"'
+    Write-Host '  download.bat "https://x.com/example_user/status/1234567890123456789/video/1"'
+    Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P -o "D:\Videos"'
     Write-Host '  download.bat -p "http://127.0.0.1:7890" -t 16 "https://www.huya.com/video/play/1234567890.html"'
     Write-Host '  download.bat --quality=720P --out "D:\Videos" --no-dialog "https://www.huya.com/video/play/1234567890.html"'
 }
@@ -514,6 +585,7 @@ function Parse-CliTokens {
                 "--outdir"  { $script:OutDir = $val; break }
                 "--quality" { $script:Quality = $val; break }
                 "--proxy"   { $script:Proxy = $val; break }
+                "--cookies" { $script:Cookies = $val; break }
                 "--threads" {
                     $tv = Try-Int $val
                     if ($null -eq $tv -or $tv -lt 1) { throw "无效的线程数: '$val'" }
@@ -534,7 +606,12 @@ function Parse-CliTokens {
             "--keep-ts"         { $script:KeepTs = $true; continue }
             "--no-cdn-optimize" { $script:NoCdnOptimize = $true; continue }
             "--no-ali-cdn"      { $script:NoCdnOptimize = $true; continue }
+            "--direct"          { $script:Direct = $true; continue }
             "--verbose"         { $script:VerboseLog = $true; continue }
+            "--cookies" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:Cookies = $tokens[$i]; continue
+            }
             "--url" {
                 if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
                 $i++; $script:Url = $tokens[$i]; continue
@@ -663,13 +740,43 @@ try {
     $resolvedOutDir = (Resolve-Path -LiteralPath $OutDir).Path
     $freeBytesStart = Get-FreeDriveBytes $resolvedOutDir
 
+    $proxyAutoDetected = $false
+    if ($Direct) {
+        $Proxy = ""
+    } elseif ([string]::IsNullOrWhiteSpace($Proxy) -and (Get-AdapterFlag $adapter "AutoDetectLocalProxy" $false)) {
+        $detectedProxy = Find-LocalProxy
+        if (-not [string]::IsNullOrWhiteSpace($detectedProxy)) {
+            $Proxy = $detectedProxy
+            $proxyAutoDetected = $true
+        }
+    }
+
     $ytBaseArgs = @("--no-update")
+    if (Get-AdapterFlag $adapter "NoPlaylist" $false) {
+        $ytBaseArgs += "--no-playlist"
+    }
     if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
         $ytBaseArgs += @("--proxy", $Proxy.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Cookies)) {
+        if (-not (Test-Path -LiteralPath $Cookies)) {
+            throw "指定的 Cookie 文件不存在: $Cookies"
+        }
+        $resolvedCookies = (Resolve-Path -LiteralPath $Cookies).Path
+        $ytBaseArgs += @("--cookies", $resolvedCookies)
     }
 
     $optStatus = if ($NoCdnOptimize) { "关闭" } else { "开启($($adapter["OptimizeLabel"]))" }
     $loadedText = if ($loadedAdapters.Count -gt 0) { $loadedAdapters -join ", " } else { "仅通用模式" }
+    $proxyDisplay = if ($Direct) {
+        "直连 (强制)"
+    } elseif ([string]::IsNullOrWhiteSpace($Proxy)) {
+        "直连"
+    } elseif ($proxyAutoDetected) {
+        "$($Proxy.Trim()) (自动探测)"
+    } else {
+        $Proxy.Trim()
+    }
 
     Write-Host "========================================================================" -ForegroundColor DarkCyan
     Write-Host ("[{0}] 通用视频便携下载工具 (Video Downloader) 启动 ({1})" -f (Get-NowStamp), (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
@@ -682,7 +789,7 @@ try {
     } else {
         "自动查询后手动选择"
     }
-    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | 流优化: {3}" -f $qDisplay, $Threads, $(if ([string]::IsNullOrWhiteSpace($Proxy)) { "直连" } else { $Proxy.Trim() }), $optStatus)
+    Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | 流优化: {3}" -f $qDisplay, $Threads, $proxyDisplay, $optStatus)
     $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
     Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
     Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
@@ -700,7 +807,14 @@ try {
 
     $jsonRaw = $null
     if ($adapter["PreferDirectMetadata"]) {
-        $jsonRaw = & $YtDlp --no-update -j $Url 2>$null
+        $ytDirectArgs = @("--no-update")
+        if (Get-AdapterFlag $adapter "NoPlaylist" $false) {
+            $ytDirectArgs += "--no-playlist"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Cookies)) {
+            $ytDirectArgs += @("--cookies", $resolvedCookies)
+        }
+        $jsonRaw = & $YtDlp @ytDirectArgs -j $Url 2>$null
         if (($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonRaw)) -and -not [string]::IsNullOrWhiteSpace($Proxy)) {
             Write-Host ("[{0}] [1/4] 直连解析失败，尝试通过代理 {1} 解析..." -f (Get-NowStamp), $Proxy.Trim()) -ForegroundColor Yellow
             $jsonRaw = & $YtDlp @ytBaseArgs -j $Url
@@ -714,7 +828,13 @@ try {
     $sw1.Stop()
     $stageTimes["解析元数据"] = $sw1.Elapsed.TotalSeconds
 
-    $info = ($jsonRaw -join "`n") | ConvertFrom-Json
+    try {
+        $info = ($jsonRaw -join "`n") | ConvertFrom-Json
+    } catch {
+        $firstJsonLine = @($jsonRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($firstJsonLine)) { throw }
+        $info = $firstJsonLine | ConvertFrom-Json
+    }
     $vid = [string](Get-Prop $info "id" "unknown")
     $extractor = [string](Get-Prop $info "extractor_key" $platformName)
     $rawTitle = [string](Get-Prop $info "title" "")
@@ -726,7 +846,8 @@ try {
     $durationStr = if ($durationSec -gt 0) { Format-Span $durationSec } else { "未知" }
 
     $rawFormats = @(Get-Prop $info "formats" @())
-    $formats = Get-SelectableFormats -RawFormats $rawFormats
+    $preferMuxed = (Get-AdapterFlag $adapter "PreferMuxedFormats" $false) -and (-not $NoCdnOptimize)
+    $formats = Get-SelectableFormats -RawFormats $rawFormats -PreferMuxed $preferMuxed
     $isInputRedirected = $false
     try { $isInputRedirected = [Console]::IsInputRedirected } catch { $isInputRedirected = $false }
     $allowQualityPrompt = (-not $DryRun) -and (-not $NoDialog) -and [Environment]::UserInteractive -and (-not $isInputRedirected)
@@ -755,7 +876,10 @@ try {
 
     $isHls = ($chosenProto -match 'm3u8') -or ($streamUrl -match '\.m3u8(\?|$)')
 
-    $safeTitle = ($title -replace '[\\/:*?"<>|]', '_').Trim()
+    $safeTitle = (($title -replace '[\r\n\t]+', ' ') -replace '[\\/:*?"<>|]', '_' -replace '\s{2,}', ' ').Trim().TrimEnd('.')
+    if ($safeTitle.Length -gt 80) {
+        $safeTitle = $safeTitle.Substring(0, 80).Trim().TrimEnd('.')
+    }
     if ([string]::IsNullOrWhiteSpace($safeTitle)) {
         $safeTitle = "${platformName}_$vid"
     }
