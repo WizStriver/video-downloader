@@ -6,3 +6,6 @@ downloads/*
 !downloads/.gitkeep
 .DS_Store
 Thumbs.db
+tools/gpac/GPAC.cfg
+tools/gpac/creds.key
+tools/gpac/Storage/
