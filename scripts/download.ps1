@@ -412,10 +412,11 @@ function Get-SelectableFormats {
             $candidates = $muxed
         }
     }
-    return @($candidates | Sort-Object `
+    $sorted = @($candidates | Sort-Object `
         @{ Expression = { Get-FormatHeight $_ }; Descending = $true }, `
         @{ Expression = { $t = Try-Double ([string](Get-Prop $_ "tbr" "")); if ($null -ne $t) { $t } else { 0.0 } }; Descending = $true }, `
         @{ Expression = { $f = Try-Double ([string](Get-Prop $_ "fps" "")); if ($null -ne $f) { $f } else { 0.0 } }; Descending = $true })
+    return $sorted
 }
 
 function Format-OptionLine {
@@ -459,12 +460,13 @@ function Format-OptionLine {
 
 function Resolve-SelectedFormat {
     param(
-        $Formats,
+        [object[]]$Formats,
         [string]$RequestedQuality,
         [bool]$AllowPrompt,
         [bool]$IsDryRun
     )
-    if ($null -eq $Formats -or $Formats.Count -eq 0) {
+    $Formats = @($Formats | Where-Object { $null -ne $_ })
+    if ($Formats.Count -eq 0) {
         throw "未能从视频元数据中获取到可用播放流。"
     }
 
@@ -711,7 +713,7 @@ try {
 
     $platformCtx = Resolve-PlatformAdapter -TargetUrl $Url -PlatformsDir (Join-Path $PSScriptRoot "platforms")
     $adapter = $platformCtx["Adapter"]
-    $loadedAdapters = $platformCtx["LoadedNames"]
+    $loadedAdapters = @($platformCtx["LoadedNames"])
     $platformName = [string]$adapter["Name"]
     $platformDisplay = [string]$adapter["DisplayName"]
 
@@ -847,7 +849,7 @@ try {
 
     $rawFormats = @(Get-Prop $info "formats" @())
     $preferMuxed = (Get-AdapterFlag $adapter "PreferMuxedFormats" $false) -and (-not $NoCdnOptimize)
-    $formats = Get-SelectableFormats -RawFormats $rawFormats -PreferMuxed $preferMuxed
+    $formats = @(Get-SelectableFormats -RawFormats $rawFormats -PreferMuxed $preferMuxed)
     $isInputRedirected = $false
     try { $isInputRedirected = [Console]::IsInputRedirected } catch { $isInputRedirected = $false }
     $allowQualityPrompt = (-not $DryRun) -and (-not $NoDialog) -and [Environment]::UserInteractive -and (-not $isInputRedirected)
