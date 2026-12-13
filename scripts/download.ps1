@@ -1156,7 +1156,7 @@ try {
         Write-Host ("[{0}] [3/4] 正在使用 GPAC 无损转封装为 Fast-Start MP4（不重编码，输出实时封装进度）..." -f (Get-NowStamp)) -ForegroundColor Cyan
         Set-ConsoleTitleSafe "封装 MP4 中... - VideoDL"
 
-        & $Gpac -r=mp4mx -i $rawTs -o "${tmpMp4}:store=fstart"
+        & $Gpac -p=0 -r=mp4mx -i $rawTs -o "${tmpMp4}:store=fstart"
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpMp4)) {
             throw "GPAC 封装失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
         }
@@ -1184,7 +1184,7 @@ try {
 
     if ($finalExt -eq "mp4") {
         Write-Host ("[{0}] [4/4] 正在使用 MP4Box 校验音视频轨道与容器结构..." -f (Get-NowStamp)) -ForegroundColor Cyan
-        $mp4InfoLines = @(& $Mp4Box -info $targetToCheck)
+        $mp4InfoLines = @(& $Mp4Box -p=0 -info $targetToCheck)
         if ($LASTEXITCODE -ne 0) {
             throw "MP4Box 校验失败（EXIT=$LASTEXITCODE），临时文件已保留在: $tempDownloadPath"
         }
