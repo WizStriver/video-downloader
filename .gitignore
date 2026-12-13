@@ -2,10 +2,9 @@
 *.ts
 *.part
 *.ytdl
+*.hls_segs/
+*.hls_tmp/
 downloads/*
 !downloads/.gitkeep
 .DS_Store
 Thumbs.db
-tools/gpac/GPAC.cfg
-tools/gpac/creds.key
-tools/gpac/Storage/

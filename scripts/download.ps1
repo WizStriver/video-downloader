@@ -1,11 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    多平台视频无损下载与 MP4 封装脚本
+    多平台视频下载与音画同步 Fast-Start MP4 封装脚本
 .DESCRIPTION
-    使用仓库内置的便携版 yt-dlp 与 GPAC (gpac / mp4box)，自动识别平台并加载
+    使用仓库内置的便携版 yt-dlp 与 FFmpeg (ffmpeg / ffprobe)，自动识别平台并加载
     scripts\platforms\*.ps1 平台适配规则（目前已内置虎牙、X/Twitter，其他站点走通用模式）。
-    默认直连下载，未指定目录时弹出 Windows 文件夹选择窗口，提供分阶段计时、
-    实时秒级进度条、分片计数、瞬时/均速与预计完成时间，完成后无损封装为 Fast-Start MP4。
+    支持 HLS #EXT-X-DISCONTINUITY 分段高并发下载与分片重连时间戳对齐，保留视频无损直拷，
+    完成后校验音画同步与轨道信息并输出 Fast-Start MP4。
 #>
 [CmdletBinding()]
 param(
@@ -31,6 +31,8 @@ param(
     [switch]$Direct,
 
     [switch]$KeepTs,
+
+    [switch]$CopyAudio,
 
     [Alias("NoAliCdn")]
     [switch]$NoCdnOptimize,
@@ -583,10 +585,11 @@ function Show-Usage {
     Write-Host "  -c, --cookies <文件>     传入 cookies.txt（用于登录/年龄限制视频）"
     Write-Host "  -t, --threads <数量>     并发下载线程数（默认 24）"
     Write-Host "  --no-dialog              禁止一切交互弹窗（自动使用系统“下载”目录 + 最高画质）"
-    Write-Host "  --keep-ts                HLS 封装完成后保留原始 .raw.ts 文件"
+    Write-Host "  --keep-ts                HLS 封装完成后保留原始 .ts 临时分片/文件"
+    Write-Host "  --copy-audio             非断流 HLS 仅执行纯 -c copy 封装（跳过音频重采样对齐）"
     Write-Host "  --no-cdn-optimize        禁用平台适配器的 CDN/流优化"
     Write-Host "  --dry-run                演习模式：只解析信息与流地址，不弹窗、不下载"
-    Write-Host "  -v, --verbose            输出详细调试日志与完整 MP4Box 信息"
+    Write-Host "  -v, --verbose            输出详细调试日志与完整 FFprobe 信息"
     Write-Host "  -h, --help, /?           显示本帮助信息"
     Write-Host ""
     Write-Host "说明:" -ForegroundColor Cyan
@@ -646,6 +649,7 @@ function Parse-CliTokens {
             "--dry-run"         { $script:DryRun = $true; continue }
             "--no-dialog"       { $script:NoDialog = $true; continue }
             "--keep-ts"         { $script:KeepTs = $true; continue }
+            "--copy-audio"      { $script:CopyAudio = $true; continue }
             "--no-cdn-optimize" { $script:NoCdnOptimize = $true; continue }
             "--no-ali-cdn"      { $script:NoCdnOptimize = $true; continue }
             "--direct"          { $script:Direct = $true; continue }
@@ -704,6 +708,290 @@ function Parse-CliTokens {
     }
 }
 
+function Enable-Tls12 {
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    } catch {}
+}
+
+function Get-HttpTextContent {
+    param(
+        [string]$TargetUrl,
+        [string]$ProxyUrl = "",
+        [bool]$ForceDirect = $false,
+        [int]$TimeoutSec = 15
+    )
+    Enable-Tls12
+    if (-not ("System.Net.Http.HttpClientHandler" -as [type])) {
+        Add-Type -AssemblyName System.Net.Http
+    }
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    if (-not [string]::IsNullOrWhiteSpace($ProxyUrl)) {
+        $handler.Proxy = [System.Net.WebProxy]::new($ProxyUrl.Trim())
+        $handler.UseProxy = $true
+    } elseif ($ForceDirect) {
+        $handler.UseProxy = $false
+    }
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+    try {
+        $resp = $client.GetAsync($TargetUrl).GetAwaiter().GetResult()
+        [void]$resp.EnsureSuccessStatusCode()
+        return $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    } finally {
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
+function Parse-HlsPlaylistGroups {
+    param(
+        [string]$PlaylistUrl,
+        [string]$PlaylistText
+    )
+    $baseUri = [System.Uri]$PlaylistUrl
+    $groups = New-Object System.Collections.Generic.List[object]
+    $currentSegs = New-Object System.Collections.Generic.List[object]
+    $pendingDur = 0.0
+    $totalSegs = 0
+    $totalDur = 0.0
+    $discCount = 0
+
+    $hasUnsupportedTags = ($PlaylistText -match '(?m)^#EXT-X-(KEY|MAP|BYTERANGE)\b')
+    $isMasterPlaylist = ($PlaylistText -match '(?m)^#EXT-X-STREAM-INF\b')
+
+    foreach ($rawLine in ($PlaylistText -split "`r?`n")) {
+        $ln = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+        if ($ln -match '^#EXT-X-DISCONTINUITY\b') {
+            $discCount++
+            if ($currentSegs.Count -gt 0) {
+                $groups.Add(@($currentSegs.ToArray()))
+                $currentSegs = New-Object System.Collections.Generic.List[object]
+            }
+            continue
+        }
+        if ($ln -match '^#EXTINF:([0-9]+(?:\.[0-9]+)?)') {
+            $d = 0.0
+            if ([double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d)) {
+                $pendingDur = $d
+            } else {
+                $pendingDur = 0.0
+            }
+            continue
+        }
+        if ($ln.StartsWith("#")) { continue }
+
+        $segUri = ([System.Uri]::new($baseUri, $ln)).AbsoluteUri
+        $currentSegs.Add([pscustomobject]@{
+            Url      = $segUri
+            Duration = $pendingDur
+        })
+        $totalSegs++
+        $totalDur += $pendingDur
+        $pendingDur = 0.0
+    }
+    if ($currentSegs.Count -gt 0) {
+        $groups.Add(@($currentSegs.ToArray()))
+    }
+
+    return [pscustomobject]@{
+        Groups             = @($groups.ToArray())
+        TotalSegments      = $totalSegs
+        TotalDuration      = $totalDur
+        DiscontinuityCount = $discCount
+        HasUnsupportedTags = $hasUnsupportedTags
+        IsMasterPlaylist   = $isMasterPlaylist
+    }
+}
+
+function Ensure-HlsDownloaderType {
+    if ("VideoDlHlsDownloader" -as [type]) { return }
+    Add-Type -ReferencedAssemblies @("System.Net.Http") -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+
+public class VideoDlHlsState {
+    public int TotalCount;
+    public int CompletedCount;
+    public long DownloadedBytes;
+    public int RetryCount;
+    public int FailedCount;
+    public volatile bool Done;
+    public volatile string LastError;
+}
+
+public static class VideoDlHlsDownloader {
+    public static Task StartDownloadAll(string[] urls, string[] outPaths, string proxyUrl, bool forceDirect, int maxConcurrency, VideoDlHlsState state) {
+        return Task.Run(() => DownloadAll(urls, outPaths, proxyUrl, forceDirect, maxConcurrency, state));
+    }
+
+    public static void DownloadAll(string[] urls, string[] outPaths, string proxyUrl, bool forceDirect, int maxConcurrency, VideoDlHlsState state) {
+        ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+        if (ServicePointManager.DefaultConnectionLimit < Math.Max(64, maxConcurrency * 2)) {
+            ServicePointManager.DefaultConnectionLimit = Math.Max(64, maxConcurrency * 2);
+        }
+
+        HttpClientHandler handler = new HttpClientHandler();
+        if (!string.IsNullOrWhiteSpace(proxyUrl)) {
+            handler.Proxy = new WebProxy(proxyUrl.Trim());
+            handler.UseProxy = true;
+        } else if (forceDirect) {
+            handler.UseProxy = false;
+        }
+
+        HttpClient client = new HttpClient(handler);
+        client.Timeout = TimeSpan.FromSeconds(45);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36");
+
+        SemaphoreSlim sem = new SemaphoreSlim(Math.Max(1, maxConcurrency));
+        Task[] tasks = new Task[urls.Length];
+
+        try {
+            for (int idx = 0; idx < urls.Length; idx++) {
+                int i = idx;
+                tasks[i] = Task.Run(async () => {
+                    await sem.WaitAsync().ConfigureAwait(false);
+                    try {
+                        string url = urls[i];
+                        string dest = outPaths[i];
+                        string part = dest + ".part";
+
+                        if (File.Exists(dest)) {
+                            FileInfo fi = new FileInfo(dest);
+                            if (fi.Length > 0) {
+                                Interlocked.Increment(ref state.CompletedCount);
+                                Interlocked.Add(ref state.DownloadedBytes, fi.Length);
+                                return;
+                            }
+                        }
+
+                        for (int attempt = 1; attempt <= 15; attempt++) {
+                            int retryDelayMs = 0;
+                            try {
+                                using (HttpResponseMessage resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false)) {
+                                    resp.EnsureSuccessStatusCode();
+                                    using (Stream netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                                    using (FileStream fs = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true)) {
+                                        await netStream.CopyToAsync(fs, 65536).ConfigureAwait(false);
+                                    }
+                                }
+                                long len = new FileInfo(part).Length;
+                                if (len <= 0) {
+                                    throw new IOException("Empty HLS segment downloaded: " + url);
+                                }
+                                if (File.Exists(dest)) {
+                                    File.Delete(dest);
+                                }
+                                File.Move(part, dest);
+                                Interlocked.Increment(ref state.CompletedCount);
+                                Interlocked.Add(ref state.DownloadedBytes, len);
+                                return;
+                            } catch (Exception ex) {
+                                try {
+                                    if (File.Exists(part)) { File.Delete(part); }
+                                } catch {}
+                                if (attempt >= 15) {
+                                    Interlocked.Increment(ref state.FailedCount);
+                                    state.LastError = ex.Message;
+                                    return;
+                                }
+                                Interlocked.Increment(ref state.RetryCount);
+                                retryDelayMs = Math.Min(5000, attempt * 500);
+                            }
+                            if (retryDelayMs > 0) {
+                                await Task.Delay(retryDelayMs).ConfigureAwait(false);
+                            }
+                        }
+                    } finally {
+                        sem.Release();
+                    }
+                });
+            }
+            Task.WaitAll(tasks);
+        } finally {
+            state.Done = true;
+            sem.Dispose();
+            client.Dispose();
+            handler.Dispose();
+        }
+    }
+}
+'@
+}
+
+function Invoke-FfprobeJson {
+    param(
+        [string]$FfprobePath,
+        [string]$MediaPath
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $raw = & $FfprobePath -v error -print_format json -show_format -show_streams $MediaPath 2>&1
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $txt = ($raw | ForEach-Object { [string]$_ }) -join "`n"
+    if ($rc -ne 0 -or [string]::IsNullOrWhiteSpace($txt)) {
+        throw "ffprobe 检测失败 (EXIT=$rc): $txt"
+    }
+    return ($txt | ConvertFrom-Json)
+}
+
+function Invoke-FfmpegChecked {
+    param(
+        [string]$FfmpegPath,
+        [string[]]$Arguments,
+        [string]$ErrorContext
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $outLines = @(& $FfmpegPath @Arguments 2>&1)
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0) {
+        $msg = ($outLines | ForEach-Object { [string]$_ }) -join "`n"
+        throw "$ErrorContext (EXIT=$rc)`n$msg"
+    }
+    return $outLines
+}
+
+function Concatenate-BinaryFiles {
+    param(
+        [string[]]$InputFiles,
+        [string]$OutputFile
+    )
+    if (Test-Path -LiteralPath $OutputFile) {
+        Remove-Item -LiteralPath $OutputFile -Force
+    }
+    $buffer = New-Object byte[] 1048576
+    $outFs = [System.IO.File]::Open($OutputFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        foreach ($inFile in $InputFiles) {
+            $inFs = [System.IO.File]::Open($inFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            try {
+                while (($read = $inFs.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $outFs.Write($buffer, 0, $read)
+                }
+            } finally {
+                $inFs.Dispose()
+            }
+        }
+    } finally {
+        $outFs.Dispose()
+    }
+}
+
 function Resolve-ToolPath {
     param(
         [string]$BundledRelativePath,
@@ -747,9 +1035,10 @@ try {
 
     $isVerbose = [bool]$VerboseLog -or $PSBoundParameters.ContainsKey('Verbose')
 
-    $YtDlp  = Resolve-ToolPath -BundledRelativePath "tools\yt-dlp\yt-dlp.exe" -CommandName "yt-dlp"
-    $Gpac   = Resolve-ToolPath -BundledRelativePath "tools\gpac\gpac.exe"     -CommandName "gpac"
-    $Mp4Box = Resolve-ToolPath -BundledRelativePath "tools\gpac\mp4box.exe"   -CommandName "mp4box"
+    $YtDlp     = Resolve-ToolPath -BundledRelativePath "tools\yt-dlp\yt-dlp.exe" -CommandName "yt-dlp"
+    $Ffmpeg    = Resolve-ToolPath -BundledRelativePath "tools\ffmpeg\ffmpeg.exe" -CommandName "ffmpeg"
+    $Ffprobe   = Resolve-ToolPath -BundledRelativePath "tools\ffmpeg\ffprobe.exe" -CommandName "ffprobe"
+    $FfmpegDir = Split-Path -Parent $Ffmpeg
 
     $platformCtx = Resolve-PlatformAdapter -TargetUrl $Url -PlatformsDir (Join-Path $PSScriptRoot "platforms")
     $adapter = $platformCtx["Adapter"]
@@ -793,7 +1082,7 @@ try {
         }
     }
 
-    $ytBaseArgs = @("--no-update")
+    $ytBaseArgs = @("--no-update", "--ffmpeg-location", $FfmpegDir)
     if (Get-AdapterFlag $adapter "NoPlaylist" $false) {
         $ytBaseArgs += "--no-playlist"
     }
@@ -834,11 +1123,11 @@ try {
     Write-Host ("  目标画质 : {0} | 并发线程: {1} | 代理: {2} | 流优化: {3}" -f $qDisplay, $Threads, $proxyDisplay, $optStatus)
     $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
     Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
-    Write-Host ("  内置工具 : yt-dlp v{0} | gpac | mp4box" -f $ytVer)
+    Write-Host ("  内置工具 : yt-dlp v{0} | ffmpeg | ffprobe" -f $ytVer)
     if ($isVerbose) {
-        Write-Host ("  工具路径 : yt-dlp={0}" -f $YtDlp) -ForegroundColor DarkGray
-        Write-Host ("             gpac  ={0}" -f $Gpac) -ForegroundColor DarkGray
-        Write-Host ("             mp4box={0}" -f $Mp4Box) -ForegroundColor DarkGray
+        Write-Host ("  工具路径 : yt-dlp ={0}" -f $YtDlp) -ForegroundColor DarkGray
+        Write-Host ("             ffmpeg ={0}" -f $Ffmpeg) -ForegroundColor DarkGray
+        Write-Host ("             ffprobe={0}" -f $Ffprobe) -ForegroundColor DarkGray
     }
     Write-Host "========================================================================" -ForegroundColor DarkCyan
 
@@ -849,7 +1138,7 @@ try {
 
     $jsonRaw = $null
     if ($adapter["PreferDirectMetadata"]) {
-        $ytDirectArgs = @("--no-update")
+        $ytDirectArgs = @("--no-update", "--ffmpeg-location", $FfmpegDir)
         if (Get-AdapterFlag $adapter "NoPlaylist" $false) {
             $ytDirectArgs += "--no-playlist"
         }
@@ -932,9 +1221,43 @@ try {
     $finalOut = Join-Path $resolvedOutDir "$safeTitle [$vid].$finalExt"
     $tempDownloadPath = if ($isHls) { $rawTs } elseif ($finalExt -eq "mp4") { $tmpMp4 } else { Join-Path $resolvedOutDir "${platformName}_$vid.tmp.$finalExt" }
 
+    $hlsSegDir = Join-Path $resolvedOutDir "${platformName}_$vid.hls_segs"
+    $hlsPlan = $null
+    $useSegmentedHlsSync = $false
+    $hlsInspectNote = ""
+    if ($isHls -and $streamUrl -match '^https?://') {
+        try {
+            $m3u8Text = Get-HttpTextContent -TargetUrl $streamUrl -ProxyUrl $Proxy -ForceDirect ([bool]$Direct) -TimeoutSec 15
+            $parsedHls = Parse-HlsPlaylistGroups -PlaylistUrl $streamUrl -PlaylistText $m3u8Text
+            if ((-not $parsedHls.IsMasterPlaylist) -and (-not $parsedHls.HasUnsupportedTags) -and ($parsedHls.TotalSegments -gt 0)) {
+                $hlsPlan = $parsedHls
+                if ($parsedHls.Groups.Count -gt 1) {
+                    $useSegmentedHlsSync = $true
+                    $hlsInspectNote = ("{0} 片 (时长 {1}, 含 {2} 处 DISCONTINUITY -> 启用分段防音画漂移模式)" -f $parsedHls.TotalSegments, (Format-Span $parsedHls.TotalDuration), $parsedHls.DiscontinuityCount)
+                } else {
+                    $syncWord = if ($CopyAudio) { "标准纯复制模式 (--copy-audio)" } else { "连续 HLS 音画对齐模式" }
+                    $hlsInspectNote = ("{0} 片 (时长 {1}, 无 DISCONTINUITY -> {2})" -f $parsedHls.TotalSegments, (Format-Span $parsedHls.TotalDuration), $syncWord)
+                }
+            }
+        } catch {
+            if ($isVerbose) {
+                Write-Host ("[{0}] [1/4] HLS 清单预检跳过（回退标准下载）：{1}" -f (Get-NowStamp), $_.Exception.Message) -ForegroundColor DarkGray
+            }
+        }
+    }
+
     $dlLeaf = Split-Path -Leaf $tempDownloadPath
     $partFiles = @(Get-ChildItem -LiteralPath $resolvedOutDir -Filter "$dlLeaf.part*" -ErrorAction SilentlyContinue)
     $partBytes = if ($partFiles.Count -gt 0) { ($partFiles | Measure-Object -Property Length -Sum).Sum } else { 0 }
+    $cachedSegCount = 0
+    $cachedSegBytes = 0L
+    if ($useSegmentedHlsSync -and (Test-Path -LiteralPath $hlsSegDir)) {
+        $existingSegs = @(Get-ChildItem -LiteralPath $hlsSegDir -Filter "seg_*.ts" -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 })
+        $cachedSegCount = $existingSegs.Count
+        if ($cachedSegCount -gt 0) {
+            $cachedSegBytes = [long](($existingSegs | Measure-Object -Property Length -Sum).Sum)
+        }
+    }
 
     Write-Host ("[{0}] [1/4] 解析完成 (耗时 {1:N2}s)：" -f (Get-NowStamp), $sw1.Elapsed.TotalSeconds) -ForegroundColor Green
     Write-Host ("  视频标题 : {0} (ID: {1} | 解析器: {2})" -f $title, $vid, $extractor)
@@ -942,7 +1265,12 @@ try {
     Write-Host ("  视频时长 : {0} ({1:N0}s) | 选用画质: {2} ({3}) | 协议: {4}" -f $durationStr, $durationSec, $chosenFmtId, $chosenRes, $(if ($isHls) { "HLS(m3u8)" } else { $chosenProto }))
     Write-Host ("  可用格式 : {0}" -f $fmtSummary)
     Write-Host ("  流节点   : {0}{1}" -f $cdnHost, $(if ($origHost -ne $cdnHost) { " (已从 $origHost 切换)" } else { "" }))
-    if ($partFiles.Count -gt 0) {
+    if (-not [string]::IsNullOrWhiteSpace($hlsInspectNote)) {
+        Write-Host ("  HLS 切片 : {0}" -f $hlsInspectNote) -ForegroundColor $(if ($useSegmentedHlsSync) { "Cyan" } else { "Gray" })
+    }
+    if ($cachedSegCount -gt 0) {
+        Write-Host ("  断点缓存 : 发现 {0} 个已下载 HLS 分片（{1}），将自动续传" -f $cachedSegCount, (Format-Size $cachedSegBytes)) -ForegroundColor Yellow
+    } elseif ($partFiles.Count -gt 0) {
         Write-Host ("  断点缓存 : 发现 {0} 个残余分片文件，已缓存 {1}，将自动续传" -f $partFiles.Count, (Format-Size $partBytes)) -ForegroundColor Yellow
     }
     Write-Host ("  最终输出 : {0}" -f $finalOut)
@@ -950,9 +1278,9 @@ try {
     if ($DryRun) {
         Write-Host "[DryRun] 工具与路径校验：" -ForegroundColor Yellow
         Write-Host "  yt-dlp : $YtDlp"
-        Write-Host "  gpac   : $Gpac"
-        Write-Host "  mp4box : $Mp4Box"
-        Write-Host "  tempDl : $tempDownloadPath"
+        Write-Host "  ffmpeg : $Ffmpeg"
+        Write-Host "  ffprobe: $Ffprobe"
+        Write-Host "  tempDl : $(if ($useSegmentedHlsSync) { $hlsSegDir } else { $tempDownloadPath })"
         Write-Host "  tempMp4: $tmpMp4"
         Write-Host "  stream : $streamUrl"
         exit 0
@@ -974,24 +1302,8 @@ try {
     }
 
     $refreshHint = if ($canInPlace) { "原位刷新实时进度" } else { "滚动输出实时进度" }
-    Write-Host ("[{0}] [2/4] 开始下载视频流（{1} 线程并发，{2}）..." -f (Get-NowStamp), $Threads, $refreshHint) -ForegroundColor Cyan
-
-    $dlArgs = $ytBaseArgs + @(
-        "-N", $Threads,
-        "--retries", "15",
-        "--fragment-retries", "15",
-        "--retry-sleep", "fragment:1",
-        "--newline",
-        "--progress-delta", "0.5",
-        "--console-title",
-        "--progress-template", "download:VPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
-        "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - VideoDL",
-        "-o", $tempDownloadPath,
-        $streamUrl
-    )
-    if ($isVerbose) {
-        $dlArgs = @("-v") + $dlArgs
-    }
+    $modeLabel = if ($useSegmentedHlsSync) { "HLS 分组防漂移并发" } else { "线程并发" }
+    Write-Host ("[{0}] [2/4] 开始下载视频流（{1} {2}，{3}）..." -f (Get-NowStamp), $Threads, $modeLabel, $refreshHint) -ForegroundColor Cyan
 
     $script:inPlaceActive = $false
 
@@ -1023,149 +1335,400 @@ try {
         $script:inPlaceActive = $true
     }
 
-    $prevUnbuf = $env:PYTHONUNBUFFERED
-    $prevIoEnc = $env:PYTHONIOENCODING
-    $prevEap   = $ErrorActionPreference
-    $env:PYTHONUNBUFFERED = "1"
-    $env:PYTHONIOENCODING = "utf-8"
-    $ErrorActionPreference = "Continue"
+    $dlFileSize = 0L
+    $hlsGroupSegmentFiles = @()
 
-    try {
-        & $YtDlp @dlArgs 2>&1 | ForEach-Object {
-            $isErrRec = ($_ -is [System.Management.Automation.ErrorRecord])
-            $line = if ($isErrRec) { $_.Exception.Message } else { [string]$_ }
-            if ($line.StartsWith("VPROG|")) {
-                $parts = $line.Split("|")
-                if ($parts.Count -ge 10) {
-                    $status   = $parts[1]
-                    $dlBytes  = Try-Double $parts[2]
-                    $totExact = Try-Double $parts[3]
-                    $totEst   = Try-Double $parts[4]
-                    $spd      = Try-Double $parts[5]
-                    $elapsed  = Try-Double $parts[6]
-                    $eta      = Try-Double $parts[7]
-                    $fragIdx  = Try-Int $parts[8]
-                    $fragCnt  = Try-Int $parts[9]
+    if ($useSegmentedHlsSync) {
+        New-Item -ItemType Directory -Force -Path $hlsSegDir | Out-Null
+        Ensure-HlsDownloaderType
 
-                    $isEst = $false
-                    $totBytes = $null
-                    if ($null -ne $totExact -and $totExact -gt 0) {
-                        $totBytes = $totExact
-                    } elseif ($null -ne $totEst -and $totEst -gt 0) {
-                        $totBytes = $totEst
-                        $isEst = $true
+        $segUrlList = New-Object System.Collections.Generic.List[string]
+        $segPathList = New-Object System.Collections.Generic.List[string]
+        $groupPathsList = New-Object System.Collections.Generic.List[object]
+        $segCounter = 0
+        for ($g = 0; $g -lt $hlsPlan.Groups.Count; $g++) {
+            $gFiles = New-Object System.Collections.Generic.List[string]
+            foreach ($segObj in $hlsPlan.Groups[$g]) {
+                $segPath = Join-Path $hlsSegDir ("seg_{0:D5}.ts" -f $segCounter)
+                $segUrlList.Add([string]$segObj.Url)
+                $segPathList.Add($segPath)
+                $gFiles.Add($segPath)
+                $segCounter++
+            }
+            $groupPathsList.Add(@($gFiles.ToArray()))
+        }
+        $hlsGroupSegmentFiles = @($groupPathsList.ToArray())
+
+        $dlState = [VideoDlHlsState]::new()
+        $dlState.TotalCount = $segCounter
+        $urlArr = $segUrlList.ToArray()
+        $pathArr = $segPathList.ToArray()
+        $forceDirectBool = [bool]$Direct
+        $proxyStr = if ([string]::IsNullOrWhiteSpace($Proxy)) { "" } else { $Proxy.Trim() }
+
+        $dlTask = [VideoDlHlsDownloader]::StartDownloadAll($urlArr, $pathArr, $proxyStr, $forceDirectBool, $Threads, $dlState)
+
+        $prevTime = 0.0
+        $prevBytes = 0L
+        $prevDone = -1
+        $lastShownElapsed = -1.0
+
+        try {
+            while (-not $dlTask.IsCompleted -or ($prevDone -lt $dlState.CompletedCount)) {
+                Start-Sleep -Milliseconds 400
+                $curDone = $dlState.CompletedCount
+                $curBytes = $dlState.DownloadedBytes
+                $curElapsed = $sw2.Elapsed.TotalSeconds
+
+                $shouldRender = $dlTask.IsCompleted -or ($curDone -ne $prevDone) -or (($curElapsed - $lastShownElapsed) -ge 0.5)
+                if ($shouldRender) {
+                    $dt = $curElapsed - $prevTime
+                    $db = $curBytes - $prevBytes
+                    $instSpd = if ($dt -ge 0.25 -and $db -gt 0) { [double]$db / $dt } elseif ($curElapsed -ge 0.5 -and $curBytes -gt 0) { [double]$curBytes / $curElapsed } else { 0.0 }
+                    if ($dt -ge 0.5) {
+                        $prevTime = $curElapsed
+                        $prevBytes = $curBytes
                     }
+                    $prevDone = $curDone
+                    $lastShownElapsed = $curElapsed
 
-                    $pct = 0.0
-                    $pctText = " --.-%"
-                    if ($null -ne $dlBytes -and $null -ne $totBytes -and $totBytes -gt 0) {
-                        $pct = [math]::Min(100.0, ($dlBytes / $totBytes) * 100.0)
-                        $pctText = ("{0,5:N1}%" -f $pct)
-                    }
+                    $pct = if ($segCounter -gt 0) { [math]::Min(100.0, ([double]$curDone / [double]$segCounter) * 100.0) } else { 0.0 }
                     $bar = Get-ProgressBar -Percent $pct -Width 20
+                    $pctText = ("{0,5:N1}%" -f $pct)
+                    $fragRem = [math]::Max(0, $segCounter - $curDone)
+                    $fragText = (" | 分片 {0}/{1}(剩{2})" -f $curDone, $segCounter, $fragRem)
 
-                    $dlText = if ($null -ne $dlBytes) { Format-Size $dlBytes } else { "--" }
-                    $totText = if ($null -ne $totBytes) { ($(if ($isEst) { "~" } else { "" }) + (Format-Size $totBytes)) } else { "未知" }
-                    $remText = if ($null -ne $dlBytes -and $null -ne $totBytes -and $totBytes -ge $dlBytes) { Format-Size ($totBytes - $dlBytes) } else { "--" }
+                    $totEst = if ($curDone -gt 0 -and $curBytes -gt 0) { ([double]$curBytes / [double]$curDone) * [double]$segCounter } else { $null }
+                    $dlText = Format-Size $curBytes
+                    $totText = if ($null -ne $totEst) { "~" + (Format-Size $totEst) } else { "未知" }
+                    $remText = if ($null -ne $totEst -and $totEst -ge $curBytes) { Format-Size ($totEst - $curBytes) } else { "--" }
 
-                    $fragText = ""
-                    if ($null -ne $fragCnt -and $fragCnt -gt 0 -and $null -ne $fragIdx) {
-                        $fragRem = [math]::Max(0, $fragCnt - $fragIdx)
-                        $fragText = (" | 分片 {0}/{1}(剩{2})" -f $fragIdx, $fragCnt, $fragRem)
-                    }
+                    $instSpdText = if ($instSpd -gt 0) { ("{0}({1:N1}Mbps)" -f (Format-Speed $instSpd), ($instSpd * 8.0 / 1000000.0)) } else { "计算中" }
+                    $avgSpdText = if ($curElapsed -ge 0.5 -and $curBytes -gt 0) { Format-Speed ($curBytes / $curElapsed) } else { "--" }
+                    $elapsedText = Format-Span $curElapsed
 
-                    $instSpdText = if ($null -ne $spd -and $spd -gt 0) {
-                        ("{0}({1:N1}Mbps)" -f (Format-Speed $spd), ($spd * 8.0 / 1000000.0))
-                    } else {
-                        "计算中"
-                    }
-
-                    $avgSpdText = if ($null -ne $dlBytes -and $null -ne $elapsed -and $elapsed -ge 1.0) {
-                        Format-Speed ($dlBytes / $elapsed)
-                    } else {
-                        "--"
-                    }
-
-                    $elapsedText = if ($null -ne $elapsed) { Format-Span $elapsed } else { Format-Span $sw2.Elapsed.TotalSeconds }
-                    $etaText = if ($null -ne $eta -and $eta -ge 0) {
-                        $finishWall = (Get-Date).AddSeconds($eta).ToString("HH:mm:ss")
-                        ("{0}(预计{1})" -f (Format-Span $eta), $finishWall)
-                    } elseif ($status -eq "finished") {
-                        "00:00:00"
+                    $etaSec = if ($curDone -eq $segCounter) { 0.0 } elseif ($curDone -ge 5 -and $curElapsed -ge 1.0 -and $curDone -gt 0) {
+                        (($curElapsed / [double]$curDone) * [double]$fragRem)
+                    } else { $null }
+                    $etaText = if ($null -ne $etaSec) {
+                        $finishWall = (Get-Date).AddSeconds($etaSec).ToString("HH:mm:ss")
+                        ("{0}(预计{1})" -f (Format-Span $etaSec), $finishWall)
                     } else {
                         "计算中"
                     }
 
                     $line1 = ("[{0}] {1} {2}{3} | {4} / {5} (余{6})" -f (Get-NowStamp), $bar, $pctText, $fragText, $dlText, $totText, $remText)
                     $line2 = ("           瞬时 {0} | 均速 {1} | 已用 {2} | 剩余 {3}" -f $instSpdText, $avgSpdText, $elapsedText, $etaText)
-
                     if ($canInPlace) {
                         Write-InPlaceProgress -Line1 $line1 -Line2 $line2
                     } else {
                         Write-Host ("{0} | 瞬时 {1} 均速 {2} | 已用 {3} 剩余 {4}" -f $line1, $instSpdText, $avgSpdText, $elapsedText, $etaText)
                     }
-
                     Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - VideoDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
                 }
-            } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
-                if ($canInPlace) {
-                    Clear-InPlaceProgress
-                }
-                if ($line -match 'Retrying') {
-                    $retryCount++
-                    Write-Host ("[{0}] [重试 #{1}] {2}" -f (Get-NowStamp), $retryCount, $line) -ForegroundColor Yellow
-                } elseif ($line -match '^WARNING:') {
-                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor Yellow
-                } elseif ($line -match '^ERROR:') {
-                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor Red
-                } elseif ($line -match '^\[(hlsnative|info|generic)\]') {
-                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor DarkCyan
-                } else {
-                    Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line)
-                }
+                if ($dlTask.IsCompleted -and $prevDone -eq $dlState.CompletedCount) { break }
+            }
+            $dlTask.GetAwaiter().GetResult()
+        } finally {
+            if ($script:inPlaceActive) {
+                [Console]::WriteLine()
+                $script:inPlaceActive = $false
             }
         }
-    } finally {
-        if ($script:inPlaceActive) {
-            [Console]::WriteLine()
-            $script:inPlaceActive = $false
+
+        $retryCount = $dlState.RetryCount
+        if ($dlState.FailedCount -gt 0 -or $dlState.CompletedCount -lt $segCounter) {
+            throw ("HLS 分片下载失败 ({0} 个分片未完成): {1}；重新运行相同命令可断点续传。" -f ($segCounter - $dlState.CompletedCount), $dlState.LastError)
         }
-        $ErrorActionPreference = $prevEap
-        $env:PYTHONUNBUFFERED = $prevUnbuf
-        $env:PYTHONIOENCODING = $prevIoEnc
+        $dlFileSize = [long]$dlState.DownloadedBytes
+    } else {
+        $dlArgs = $ytBaseArgs + @(
+            "-N", $Threads,
+            "--retries", "15",
+            "--fragment-retries", "15",
+            "--retry-sleep", "fragment:1",
+            "--newline",
+            "--progress-delta", "0.5",
+            "--console-title",
+            "--progress-template", "download:VPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+            "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - VideoDL",
+            "-o", $tempDownloadPath,
+            $streamUrl
+        )
+        if ($isVerbose) {
+            $dlArgs = @("-v") + $dlArgs
+        }
+
+        $prevUnbuf = $env:PYTHONUNBUFFERED
+        $prevIoEnc = $env:PYTHONIOENCODING
+        $prevEap   = $ErrorActionPreference
+        $env:PYTHONUNBUFFERED = "1"
+        $env:PYTHONIOENCODING = "utf-8"
+        $ErrorActionPreference = "Continue"
+
+        try {
+            & $YtDlp @dlArgs 2>&1 | ForEach-Object {
+                $isErrRec = ($_ -is [System.Management.Automation.ErrorRecord])
+                $line = if ($isErrRec) { $_.Exception.Message } else { [string]$_ }
+                if ($line.StartsWith("VPROG|")) {
+                    $parts = $line.Split("|")
+                    if ($parts.Count -ge 10) {
+                        $status   = $parts[1]
+                        $dlBytes  = Try-Double $parts[2]
+                        $totExact = Try-Double $parts[3]
+                        $totEst   = Try-Double $parts[4]
+                        $spd      = Try-Double $parts[5]
+                        $elapsed  = Try-Double $parts[6]
+                        $eta      = Try-Double $parts[7]
+                        $fragIdx  = Try-Int $parts[8]
+                        $fragCnt  = Try-Int $parts[9]
+
+                        $isEst = $false
+                        $totBytes = $null
+                        if ($null -ne $totExact -and $totExact -gt 0) {
+                            $totBytes = $totExact
+                        } elseif ($null -ne $totEst -and $totEst -gt 0) {
+                            $totBytes = $totEst
+                            $isEst = $true
+                        }
+
+                        $pct = 0.0
+                        $pctText = " --.-%"
+                        if ($null -ne $dlBytes -and $null -ne $totBytes -and $totBytes -gt 0) {
+                            $pct = [math]::Min(100.0, ($dlBytes / $totBytes) * 100.0)
+                            $pctText = ("{0,5:N1}%" -f $pct)
+                        }
+                        $bar = Get-ProgressBar -Percent $pct -Width 20
+
+                        $dlText = if ($null -ne $dlBytes) { Format-Size $dlBytes } else { "--" }
+                        $totText = if ($null -ne $totBytes) { ($(if ($isEst) { "~" } else { "" }) + (Format-Size $totBytes)) } else { "未知" }
+                        $remText = if ($null -ne $dlBytes -and $null -ne $totBytes -and $totBytes -ge $dlBytes) { Format-Size ($totBytes - $dlBytes) } else { "--" }
+
+                        $fragText = ""
+                        if ($null -ne $fragCnt -and $fragCnt -gt 0 -and $null -ne $fragIdx) {
+                            $fragRem = [math]::Max(0, $fragCnt - $fragIdx)
+                            $fragText = (" | 分片 {0}/{1}(剩{2})" -f $fragIdx, $fragCnt, $fragRem)
+                        }
+
+                        $instSpdText = if ($null -ne $spd -and $spd -gt 0) {
+                            ("{0}({1:N1}Mbps)" -f (Format-Speed $spd), ($spd * 8.0 / 1000000.0))
+                        } else {
+                            "计算中"
+                        }
+
+                        $avgSpdText = if ($null -ne $dlBytes -and $null -ne $elapsed -and $elapsed -ge 1.0) {
+                            Format-Speed ($dlBytes / $elapsed)
+                        } else {
+                            "--"
+                        }
+
+                        $elapsedText = if ($null -ne $elapsed) { Format-Span $elapsed } else { Format-Span $sw2.Elapsed.TotalSeconds }
+                        $etaText = if ($null -ne $eta -and $eta -ge 0) {
+                            $finishWall = (Get-Date).AddSeconds($eta).ToString("HH:mm:ss")
+                            ("{0}(预计{1})" -f (Format-Span $eta), $finishWall)
+                        } elseif ($status -eq "finished") {
+                            "00:00:00"
+                        } else {
+                            "计算中"
+                        }
+
+                        $line1 = ("[{0}] {1} {2}{3} | {4} / {5} (余{6})" -f (Get-NowStamp), $bar, $pctText, $fragText, $dlText, $totText, $remText)
+                        $line2 = ("           瞬时 {0} | 均速 {1} | 已用 {2} | 剩余 {3}" -f $instSpdText, $avgSpdText, $elapsedText, $etaText)
+
+                        if ($canInPlace) {
+                            Write-InPlaceProgress -Line1 $line1 -Line2 $line2
+                        } else {
+                            Write-Host ("{0} | 瞬时 {1} 均速 {2} | 已用 {3} 剩余 {4}" -f $line1, $instSpdText, $avgSpdText, $elapsedText, $etaText)
+                        }
+
+                        Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - VideoDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
+                    }
+                } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
+                    if ($canInPlace) {
+                        Clear-InPlaceProgress
+                    }
+                    if ($line -match 'Retrying') {
+                        $retryCount++
+                        Write-Host ("[{0}] [重试 #{1}] {2}" -f (Get-NowStamp), $retryCount, $line) -ForegroundColor Yellow
+                    } elseif ($line -match '^WARNING:') {
+                        Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor Yellow
+                    } elseif ($line -match '^ERROR:') {
+                        Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor Red
+                    } elseif ($line -match '^\[(hlsnative|info|generic)\]') {
+                        Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line) -ForegroundColor DarkCyan
+                    } else {
+                        Write-Host ("[{0}] {1}" -f (Get-NowStamp), $line)
+                    }
+                }
+            }
+        } finally {
+            if ($script:inPlaceActive) {
+                [Console]::WriteLine()
+                $script:inPlaceActive = $false
+            }
+            $ErrorActionPreference = $prevEap
+            $env:PYTHONUNBUFFERED = $prevUnbuf
+            $env:PYTHONIOENCODING = $prevIoEnc
+        }
+
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tempDownloadPath)) {
+            throw "下载失败或未完成（EXIT=$LASTEXITCODE）。若保留有 .part 文件，重新运行相同命令可断点续传。"
+        }
+        $dlFileSize = (Get-Item -LiteralPath $tempDownloadPath).Length
     }
 
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tempDownloadPath)) {
-        throw "下载失败或未完成（EXIT=$LASTEXITCODE）。若保留有 .part 文件，重新运行相同命令可断点续传。"
-    }
     $sw2.Stop()
     $stageTimes["下载流"] = $sw2.Elapsed.TotalSeconds
-
-    $dlFileSize = (Get-Item -LiteralPath $tempDownloadPath).Length
     $avgDlSpeed = if ($sw2.Elapsed.TotalSeconds -gt 0) { [double]$dlFileSize / $sw2.Elapsed.TotalSeconds } else { 0.0 }
     Write-Host ("[{0}] [2/4] 下载完成：文件大小 {1} ({2:N0} bytes) | 耗时 {3} | 全程均速 {4} ({5:N1} Mbps) | 重试次数 {6}" -f `
         (Get-NowStamp), (Format-Size $dlFileSize), $dlFileSize, (Format-Span $sw2.Elapsed.TotalSeconds), (Format-Speed $avgDlSpeed), ($avgDlSpeed * 8.0 / 1000000.0), $retryCount) -ForegroundColor Green
 
-    # ---------------- 阶段 3/4：GPAC 无损封装 ----------------
-    $currentStage = "3/4 GPAC 无损封装 MP4"
+    # ---------------- 阶段 3/4：FFmpeg 音画同步封装 ----------------
+    $currentStage = "3/4 FFmpeg 音画同步封装 MP4"
     $sw3 = [System.Diagnostics.Stopwatch]::StartNew()
     if ($isHls) {
         if (Test-Path -LiteralPath $tmpMp4) {
             Remove-Item -LiteralPath $tmpMp4 -Force
         }
-        Write-Host ("[{0}] [3/4] 正在使用 GPAC 无损转封装为 Fast-Start MP4（不重编码，输出实时封装进度）..." -f (Get-NowStamp)) -ForegroundColor Cyan
-        Set-ConsoleTitleSafe "封装 MP4 中... - VideoDL"
+        Set-ConsoleTitleSafe "封装同步 MP4 中... - VideoDL"
 
-        & $Gpac -p=0 -r=mp4mx -i $rawTs -o "${tmpMp4}:store=fstart"
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpMp4)) {
-            throw "GPAC 封装失败（EXIT=$LASTEXITCODE），原始 TS 已保留在: $rawTs"
+        if ($useSegmentedHlsSync) {
+            Write-Host ("[{0}] [3/4] 正在按 {1} 个 HLS 连续区间分段对齐封装（视频无损直拷 + 音频时间戳对齐）..." -f (Get-NowStamp), $hlsGroupSegmentFiles.Count) -ForegroundColor Cyan
+
+            $groupMetas = New-Object System.Collections.Generic.List[object]
+            $refSampleRate = 44100
+            $refChannels = 2
+            $refBitrate = "192k"
+            $foundRefAudio = $false
+
+            for ($gIdx = 0; $gIdx -lt $hlsGroupSegmentFiles.Count; $gIdx++) {
+                $segPaths = @($hlsGroupSegmentFiles[$gIdx])
+                if ($segPaths.Count -eq 0) { continue }
+                $groupTs = Join-Path $hlsSegDir ("group_{0:D3}.ts" -f $gIdx)
+                Concatenate-BinaryFiles -InputFiles $segPaths -OutputFile $groupTs
+                $probe = Invoke-FfprobeJson -FfprobePath $Ffprobe -MediaPath $groupTs
+                $streams = @(Get-Prop $probe "streams" @())
+                $vStream = $streams | Where-Object { (Get-Prop $_ "codec_type" "") -eq "video" } | Select-Object -First 1
+                $aStream = $streams | Where-Object { (Get-Prop $_ "codec_type" "") -eq "audio" } | Select-Object -First 1
+                if ($null -eq $vStream) {
+                    if (-not $KeepTs) { Remove-Item -LiteralPath $groupTs -Force -ErrorAction SilentlyContinue }
+                    continue
+                }
+                if (-not $foundRefAudio -and $null -ne $aStream) {
+                    $srVal = Try-Int ([string](Get-Prop $aStream "sample_rate" "44100"))
+                    $chVal = Try-Int ([string](Get-Prop $aStream "channels" "2"))
+                    if ($null -ne $srVal -and $srVal -gt 0) { $refSampleRate = $srVal }
+                    if ($null -ne $chVal -and $chVal -gt 0) { $refChannels = $chVal }
+                    $foundRefAudio = $true
+                }
+                $groupMetas.Add([pscustomobject]@{
+                    GroupIndex = $gIdx
+                    TsPath     = $groupTs
+                    HasAudio   = ($null -ne $aStream)
+                    SegCount   = $segPaths.Count
+                })
+            }
+
+            if ($groupMetas.Count -eq 0) {
+                throw "未在 HLS 分片中检测到有效视频流，分片目录已保留在: $hlsSegDir"
+            }
+
+            $groupMp4Names = New-Object System.Collections.Generic.List[string]
+            $chLayout = if ($refChannels -eq 1) { "mono" } else { "stereo" }
+
+            for ($mIdx = 0; $mIdx -lt $groupMetas.Count; $mIdx++) {
+                $gm = $groupMetas[$mIdx]
+                $gMp4Name = ("group_{0:D3}.mp4" -f $gm.GroupIndex)
+                $gMp4Path = Join-Path $hlsSegDir $gMp4Name
+                if (Test-Path -LiteralPath $gMp4Path) { Remove-Item -LiteralPath $gMp4Path -Force }
+
+                if ($gm.HasAudio) {
+                    $ffArgs = @(
+                        "-y", "-hide_banner", "-loglevel", "warning",
+                        "-fflags", "+genpts",
+                        "-i", $gm.TsPath,
+                        "-map", "0:v:0", "-map", "0:a:0",
+                        "-c:v", "copy", "-video_track_timescale", "90000",
+                        "-c:a", "aac", "-ar", "$refSampleRate", "-ac", "$refChannels", "-b:a", $refBitrate,
+                        "-af", "aresample=async=1:min_hard_comp=0.100000:first_pts=0,apad",
+                        "-shortest", "-avoid_negative_ts", "make_zero", "-max_interleave_delta", "0",
+                        $gMp4Path
+                    )
+                } else {
+                    $ffArgs = @(
+                        "-y", "-hide_banner", "-loglevel", "warning",
+                        "-fflags", "+genpts",
+                        "-i", $gm.TsPath,
+                        "-f", "lavfi", "-i", "anullsrc=channel_layout=${chLayout}:sample_rate=${refSampleRate}",
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "copy", "-video_track_timescale", "90000",
+                        "-c:a", "aac", "-ar", "$refSampleRate", "-ac", "$refChannels", "-b:a", $refBitrate,
+                        "-shortest", "-avoid_negative_ts", "make_zero",
+                        $gMp4Path
+                    )
+                }
+
+                [void](Invoke-FfmpegChecked -FfmpegPath $Ffmpeg -Arguments $ffArgs -ErrorContext ("分段 #{0} FFmpeg 同步封装失败" -f ($mIdx + 1)))
+                $groupMp4Names.Add($gMp4Name)
+                if (-not $KeepTs) {
+                    Remove-Item -LiteralPath $gm.TsPath -Force -ErrorAction SilentlyContinue
+                }
+                $audioModeNote = if ($gm.HasAudio) { "音画对齐" } else { "纯画面补静音轨" }
+                Write-Host ("[{0}] [3/4] 分段同步封装 ({1}/{2}) 完成：{3} 片 ({4})" -f (Get-NowStamp), ($mIdx + 1), $groupMetas.Count, $gm.SegCount, $audioModeNote) -ForegroundColor DarkCyan
+            }
+
+            $concatListPath = Join-Path $hlsSegDir "concat_list.txt"
+            $concatLines = $groupMp4Names | ForEach-Object { "file '$_'" }
+            [System.IO.File]::WriteAllLines($concatListPath, [string[]]$concatLines, [System.Text.UTF8Encoding]::new($false))
+
+            $concatArgs = @(
+                "-y", "-hide_banner", "-loglevel", "warning",
+                "-f", "concat", "-safe", "0",
+                "-i", $concatListPath,
+                "-c", "copy", "-movflags", "+faststart",
+                $tmpMp4
+            )
+            [void](Invoke-FfmpegChecked -FfmpegPath $Ffmpeg -Arguments $concatArgs -ErrorContext "FFmpeg 合并分段 MP4 失败")
+        } else {
+            $probe = Invoke-FfprobeJson -FfprobePath $Ffprobe -MediaPath $rawTs
+            $streams = @(Get-Prop $probe "streams" @())
+            $hasAudio = ($null -ne ($streams | Where-Object { (Get-Prop $_ "codec_type" "") -eq "audio" } | Select-Object -First 1))
+
+            if ($hasAudio -and (-not $CopyAudio)) {
+                Write-Host ("[{0}] [3/4] 正在使用 FFmpeg 封装 Fast-Start MP4（视频无损直拷 + 音频时间戳对齐）..." -f (Get-NowStamp)) -ForegroundColor Cyan
+                $ffArgs = @(
+                    "-y", "-hide_banner", "-loglevel", "warning",
+                    "-fflags", "+genpts",
+                    "-i", $rawTs,
+                    "-map", "0:v:0", "-map", "0:a:0",
+                    "-c:v", "copy", "-video_track_timescale", "90000",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-af", "aresample=async=1:min_hard_comp=0.100000:first_pts=0",
+                    "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+                    $tmpMp4
+                )
+            } else {
+                Write-Host ("[{0}] [3/4] 正在使用 FFmpeg 无损直拷封装 Fast-Start MP4..." -f (Get-NowStamp)) -ForegroundColor Cyan
+                $ffArgs = @(
+                    "-y", "-hide_banner", "-loglevel", "warning",
+                    "-fflags", "+genpts",
+                    "-i", $rawTs,
+                    "-c", "copy", "-movflags", "+faststart",
+                    $tmpMp4
+                )
+            }
+            [void](Invoke-FfmpegChecked -FfmpegPath $Ffmpeg -Arguments $ffArgs -ErrorContext "FFmpeg 封装失败，原始 TS 已保留在: $rawTs")
+        }
+
+        if (-not (Test-Path -LiteralPath $tmpMp4)) {
+            throw "FFmpeg 封装后未生成输出文件: $tmpMp4"
         }
         $sw3.Stop()
         $stageTimes["无损封装"] = $sw3.Elapsed.TotalSeconds
 
         $mp4Size = (Get-Item -LiteralPath $tmpMp4).Length
         if ($mp4Size -le 0) {
-            throw "封装后的 MP4 文件大小为 0，原始 TS 已保留在: $rawTs"
+            throw "封装后的 MP4 文件大小为 0"
         }
         $remuxSpeed = if ($sw3.Elapsed.TotalSeconds -gt 0) { [double]$dlFileSize / $sw3.Elapsed.TotalSeconds } else { 0.0 }
         $ratioPct = if ($dlFileSize -gt 0) { ($mp4Size / [double]$dlFileSize) * 100.0 } else { 100.0 }
@@ -1183,20 +1746,39 @@ try {
     $targetToCheck = if ($isHls -or $finalExt -eq "mp4") { $tmpMp4 } else { $tempDownloadPath }
 
     if ($finalExt -eq "mp4") {
-        Write-Host ("[{0}] [4/4] 正在使用 MP4Box 校验音视频轨道与容器结构..." -f (Get-NowStamp)) -ForegroundColor Cyan
-        $mp4InfoLines = @(& $Mp4Box -p=0 -info $targetToCheck)
-        if ($LASTEXITCODE -ne 0) {
-            throw "MP4Box 校验失败（EXIT=$LASTEXITCODE），临时文件已保留在: $tempDownloadPath"
+        Write-Host ("[{0}] [4/4] 正在使用 FFprobe 校验音视频轨道与同步状态..." -f (Get-NowStamp)) -ForegroundColor Cyan
+        $probeOut = Invoke-FfprobeJson -FfprobePath $Ffprobe -MediaPath $targetToCheck
+        $outFmt = Get-Prop $probeOut "format" $null
+        $outStreams = @(Get-Prop $probeOut "streams" @())
+        $vOut = $outStreams | Where-Object { (Get-Prop $_ "codec_type" "") -eq "video" } | Select-Object -First 1
+        $aOut = $outStreams | Where-Object { (Get-Prop $_ "codec_type" "") -eq "audio" } | Select-Object -First 1
+
+        $vDur = $null
+        $aDur = $null
+        if ($null -ne $vOut) {
+            $vc = [string](Get-Prop $vOut "codec_name" "?")
+            $vw = [string](Get-Prop $vOut "width" "?")
+            $vh = [string](Get-Prop $vOut "height" "?")
+            $vfps = [string](Get-Prop $vOut "avg_frame_rate" "?")
+            $vDur = Try-Double ([string](Get-Prop $vOut "duration" ""))
+            $vDurTxt = if ($null -ne $vDur) { ("{0:N2}s ({1})" -f $vDur, (Format-Span $vDur)) } else { "未知" }
+            Write-Host ("  视频轨 : {0} | {1}x{2} | fps={3} | 时长 {4}" -f $vc, $vw, $vh, $vfps, $vDurTxt) -ForegroundColor DarkGray
         }
-        $infoHighlights = @($mp4InfoLines | Where-Object {
-            $_ -match 'Movie Info|Duration|Progressive|Track \d+ Info|Media Duration|Media Type|AVC/H264 Video|MPEG-4 Audio'
-        })
-        foreach ($hl in $infoHighlights) {
-            Write-Host ("  {0}" -f $hl.Trim()) -ForegroundColor DarkGray
+        if ($null -ne $aOut) {
+            $ac = [string](Get-Prop $aOut "codec_name" "?")
+            $asr = [string](Get-Prop $aOut "sample_rate" "?")
+            $ach = [string](Get-Prop $aOut "channels" "?")
+            $aDur = Try-Double ([string](Get-Prop $aOut "duration" ""))
+            $aDurTxt = if ($null -ne $aDur) { ("{0:N2}s ({1})" -f $aDur, (Format-Span $aDur)) } else { "未知" }
+            Write-Host ("  音频轨 : {0} | {1}Hz | {2}ch | 时长 {3}" -f $ac, $asr, $ach, $aDurTxt) -ForegroundColor DarkGray
         }
-        if ($isVerbose) {
-            Write-Host "--- MP4Box 完整输出 ---" -ForegroundColor DarkGray
-            $mp4InfoLines | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+        if ($null -ne $vDur -and $null -ne $aDur) {
+            $avDiff = [math]::Abs($vDur - $aDur)
+            $syncColor = if ($avDiff -le 0.5) { "Green" } else { "Yellow" }
+            Write-Host ("  音画同步校验: 视频 {0:N3}s | 音频 {1:N3}s | 时长差 {2:N3}s" -f $vDur, $aDur, $avDiff) -ForegroundColor $syncColor
+        }
+        if ($isVerbose -and $null -ne $outFmt) {
+            Write-Host ("  容器格式: {0} | 码率 {1} bps" -f (Get-Prop $outFmt "format_name" "?"), (Get-Prop $outFmt "bit_rate" "?")) -ForegroundColor DarkGray
         }
     }
 
@@ -1204,11 +1786,20 @@ try {
     $cleanedText = "无临时 TS 需清理"
     if ($isHls) {
         if (-not $KeepTs) {
-            Remove-Item -LiteralPath $rawTs -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath "$rawTs.ytdl" -Force -ErrorAction SilentlyContinue
-            $cleanedText = "已清理临时 TS，释放空间 $(Format-Size $dlFileSize)"
+            if ($useSegmentedHlsSync) {
+                Remove-Item -LiteralPath $hlsSegDir -Recurse -Force -ErrorAction SilentlyContinue
+                $cleanedText = "已清理 HLS 临时分片目录，释放空间 $(Format-Size $dlFileSize)"
+            } else {
+                Remove-Item -LiteralPath $rawTs -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "$rawTs.ytdl" -Force -ErrorAction SilentlyContinue
+                $cleanedText = "已清理临时 TS，释放空间 $(Format-Size $dlFileSize)"
+            }
         } else {
-            $cleanedText = "已保留原始 TS ($rawTs)"
+            if ($useSegmentedHlsSync) {
+                $cleanedText = "已保留 HLS 临时分片目录 ($hlsSegDir)"
+            } else {
+                $cleanedText = "已保留原始 TS ($rawTs)"
+            }
         }
     }
     $sw4.Stop()

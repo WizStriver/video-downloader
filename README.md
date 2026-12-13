@@ -1,6 +1,6 @@
 # Video Downloader（多平台便携视频下载工具集）
 
-自包含的多平台视频下载与无损封装工具仓库：内置便携版 `yt-dlp` 与 `GPAC`（`gpac` / `mp4box`），无需额外安装 `ffmpeg` 或配置系统环境变量即可开箱使用。采用可扩展的平台适配器架构，目前已内置专属优化支持 **虎牙（Huya）** 与 **X / Twitter**，后续可平滑扩展 Bilibili、抖音、YouTube 等平台。
+自包含的多平台视频下载与音画同步封装工具仓库：内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需额外配置系统环境变量即可开箱使用。采用可扩展的平台适配器架构，目前已内置专属优化支持 **虎牙（Huya）** 与 **X / Twitter**，后续可平滑扩展 Bilibili、抖音、YouTube 等平台。
 
 ## 目录结构
 
@@ -17,7 +17,7 @@ video-downloader/
 └── tools/
     ├── yt-dlp/
     │   └── yt-dlp.exe          # 便携版 yt-dlp
-    └── gpac/                   # 便携版 GPAC 运行时（gpac.exe / mp4box.exe 及最小依赖 DLL）
+    └── ffmpeg/                 # 便携版 FFmpeg 8.1 LGPL 运行时（ffmpeg.exe / ffprobe.exe 及依赖 DLL）
 ```
 
 ## 支持平台与扩展方式
@@ -80,14 +80,15 @@ download.bat --quality=720P --out "D:\Videos" --dry-run "https://www.huya.com/vi
 | `-c`, `--cookies`, `-Cookies` | 指定 Netscape 格式 `cookies.txt` 文件路径 | 无 |
 | `-t`, `--threads`, `-Threads` | 并发下载线程数 | `24` |
 | `--no-dialog`, `-NoDialog` | 禁止弹窗与交互提示（使用 `shell:Downloads` + 最高画质） | 关闭 |
-| `--keep-ts`, `-KeepTs` | HLS 封装完成后保留原始 `.raw.ts` | 关闭 |
+| `--keep-ts`, `-KeepTs` | HLS 封装完成后保留原始 `.ts` 临时分片/文件 | 关闭 |
+| `--copy-audio`, `-CopyAudio` | 非断流 HLS 仅执行纯 `-c copy` 封装（跳过音频重采样对齐） | 关闭 |
 | `--no-cdn-optimize`, `-NoCdnOptimize` | 禁用平台适配器 CDN/流优化（兼容别名 `-NoAliCdn`） | 关闭 |
 | `--dry-run`, `-DryRun` | 演习模式：只解析信息与流地址，不弹窗、不下载 | 关闭 |
-| `-v`, `--verbose`, `-VerboseLog` | 输出工具完整路径、`yt-dlp -v` 与完整 `mp4box -info` | 关闭 |
+| `-v`, `--verbose`, `-VerboseLog` | 输出工具完整路径、`yt-dlp -v` 与完整 FFprobe 容器信息 | 关闭 |
 | `-h`, `--help`, `/?`, `-Help` | 显示帮助信息 | - |
 
 ## 实时进度与封装说明
 
-1. **实时进度与分阶段统计**：实时输出带时间戳的进度条、分片计数、瞬时/全程均速（`MiB/s` 与 `Mbps`）、ETA 与预计完成时刻、GPAC 封装进度与各阶段耗时汇总。
+1. **实时进度与分阶段统计**：实时输出双行原位刷新进度面板（带时间戳、进度条、分片计数、瞬时/全程均速 `MiB/s` 与 `Mbps`、ETA 与预计完成时刻）以及各阶段耗时汇总。
 2. **智能代理策略**：虎牙等国内平台默认直连；X / Twitter 在未传 `-p` 且未传 `--direct` 时会自动探测本地代理，避免直接超时。
-3. **GPAC 无损封装**：对于 HLS（`.m3u8`）分片流，先以 ASCII 临时文件名下载原始 `.ts`，再通过 `gpac -r=mp4mx -i ... -o ...:store=fstart` 无损转封装为 Fast-Start 标准 MP4（不重编码），经 `mp4box -info` 校验音视频轨道无误后重命名并清理临时文件；若平台直接提供音画合一 MP4（如 X `http-*`），则跳过 TS 封装，直接经 `mp4box -info` 校验音视频轨后输出。
+3. **HLS 断流防音画漂移与 FFmpeg 封装**：对于 HLS（`.m3u8`）分片流，解析后自动预检 `#EXT-X-DISCONTINUITY` 断流边界——若存在主播断流重连导致的时间戳重置，会按连续区间分组并发下载所有分片，并通过 FFmpeg 分段保留视频 100% 无损直拷（`-c:v copy`）、按时间戳对齐音频（`aresample=async=1` / 纯画面段自动补齐静音轨）后再合并为 Fast-Start 标准 MP4，最后由 `ffprobe` 校验音视频轨时长差（对非断流且只需纯流复制的场景可加 `--copy-audio`）。若平台直接提供音画合一 MP4（如 X `http-*`），则跳过 TS 封装，直接经 `ffprobe` 校验后输出。
