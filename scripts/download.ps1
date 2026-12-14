@@ -28,6 +28,8 @@ param(
     [Alias("c")]
     [string]$Cookies = "",
 
+    [string]$Cdp = "",
+
     [switch]$Direct,
 
     [switch]$KeepTs,
@@ -520,6 +522,12 @@ function Resolve-SelectedFormat {
         $exact = $Formats | Where-Object { ([string](Get-Prop $_ "format_id" "")) -ieq $q } | Select-Object -First 1
         if ($exact) { return $exact }
 
+        $byLabel = $Formats | Where-Object {
+            (([string](Get-Prop $_ "format_note" "")) -ieq $q) -or
+            (([string](Get-Prop $_ "resolution" "")) -ieq $q)
+        } | Select-Object -First 1
+        if ($byLabel) { return $byLabel }
+
         $targetH = $null
         if ($q -match '^(?i)4k$') { $targetH = 2160 }
         elseif ($q -match '^(?i)2k$') { $targetH = 1440 }
@@ -583,6 +591,7 @@ function Show-Usage {
     Write-Host "  -p, --proxy <地址>       代理地址，如 http://127.0.0.1:7890（虎牙默认直连，X 自动探测本地代理）"
     Write-Host "  --direct                 强制直连，禁用本地代理自动探测"
     Write-Host "  -c, --cookies <文件>     传入 cookies.txt（用于登录/年龄限制视频）"
+    Write-Host "  --cdp <地址>             指定 Chrome CDP 调试地址（用于 798.moe，默认自动探测 DevToolsActivePort）"
     Write-Host "  -t, --threads <数量>     并发下载线程数（默认 24）"
     Write-Host "  --no-dialog              禁止一切交互弹窗（自动使用系统“下载”目录 + 最高画质）"
     Write-Host "  --keep-ts                HLS 封装完成后保留原始 .ts 临时分片/文件"
@@ -593,13 +602,14 @@ function Show-Usage {
     Write-Host "  -h, --help, /?           显示本帮助信息"
     Write-Host ""
     Write-Host "说明:" -ForegroundColor Cyan
-    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter，其他 yt-dlp 支持平台自动走通用模式"
-    Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Cookies / -Direct / -NoDialog / -DryRun 等）"
+    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter、798 直播雷达 (798.moe)，其他 yt-dlp 支持平台自动走通用模式"
+    Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Cookies / -Cdp / -Direct / -NoDialog / -DryRun 等）"
     Write-Host "  - 也兼容裸传位置参数（目录 / 常见画质简写 / 代理地址）"
     Write-Host ""
     Write-Host "示例:" -ForegroundColor Cyan
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html"'
     Write-Host '  download.bat "https://x.com/example_user/status/1234567890123456789/video/1"'
+    Write-Host '  download.bat "https://798.moe/cut/example_streamer?replay=1234"'
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P -o "D:\Videos"'
     Write-Host '  download.bat -p "http://127.0.0.1:7890" -t 16 "https://www.huya.com/video/play/1234567890.html"'
     Write-Host '  download.bat --quality=720P --out "D:\Videos" --no-dialog "https://www.huya.com/video/play/1234567890.html"'
@@ -631,6 +641,7 @@ function Parse-CliTokens {
                 "--quality" { $script:Quality = $val; break }
                 "--proxy"   { $script:Proxy = $val; break }
                 "--cookies" { $script:Cookies = $val; break }
+                "--cdp"     { $script:Cdp = $val; break }
                 "--threads" {
                     $tv = Try-Int $val
                     if ($null -eq $tv -or $tv -lt 1) { throw "无效的线程数: '$val'" }
@@ -657,6 +668,10 @@ function Parse-CliTokens {
             "--cookies" {
                 if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
                 $i++; $script:Cookies = $tokens[$i]; continue
+            }
+            "--cdp" {
+                if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
+                $i++; $script:Cdp = $tokens[$i]; continue
             }
             "--url" {
                 if ($i + 1 -ge $tokens.Count) { throw "参数 $tok 缺少值" }
@@ -1188,57 +1203,76 @@ try {
     $sw1 = [System.Diagnostics.Stopwatch]::StartNew()
     Write-Host ("[{0}] [1/4] 正在请求 [{1}] 接口解析视频元数据..." -f (Get-NowStamp), $platformDisplay) -ForegroundColor Cyan
 
+    $adapterCtx = @{
+        Cdp       = $Cdp
+        Proxy     = $Proxy
+        Direct    = [bool]$Direct
+        Cookies   = $Cookies
+        Verbose   = $isVerbose
+        TargetUrl = $Url
+    }
+
+    $info = $null
     $jsonRaw = $null
     $metaRes = $null
     $metaFallbackProxy = ""
-    if ($adapter["PreferDirectMetadata"]) {
-        $ytDirectArgs = @("--no-update", "--ffmpeg-location", $FfmpegDir)
-        if (Get-AdapterFlag $adapter "NoPlaylist" $false) {
-            $ytDirectArgs += "--no-playlist"
+    if ($adapter.ContainsKey("ResolveMetadata") -and $null -ne $adapter["ResolveMetadata"]) {
+        $info = & $adapter["ResolveMetadata"] $Url $adapterCtx
+        if ($null -eq $info) {
+            throw "平台适配器未能解析到视频元数据。"
         }
-        if (-not [string]::IsNullOrWhiteSpace($Cookies)) {
-            $ytDirectArgs += @("--cookies", $resolvedCookies)
-        }
-        $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs $ytDirectArgs -TargetUrl $Url -MaxAttempts 2
-        if (-not $metaRes.Success) {
-            if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
-                Write-Host ("[{0}] [1/4] 直连解析失败，尝试通过代理 {1} 解析..." -f (Get-NowStamp), $Proxy.Trim()) -ForegroundColor Yellow
-                $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs $ytBaseArgs -TargetUrl $Url -MaxAttempts 2
-            } elseif (-not $Direct) {
-                $errBlob = ($metaRes.Stderr -join " ")
-                if ($errBlob -match '(?i)getaddrinfo|Failed to resolve|TransportError|timed out|ConnectionError|No video formats found|Unable to download') {
-                    $detectedFallback = Find-LocalProxy
-                    if (-not [string]::IsNullOrWhiteSpace($detectedFallback)) {
-                        Write-Host ("[{0}] [1/4] 直连解析因本机 DNS/网络异常失败，自动切换本地代理 {1} 重试..." -f (Get-NowStamp), $detectedFallback) -ForegroundColor Yellow
-                        $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs ($ytBaseArgs + @("--proxy", $detectedFallback)) -TargetUrl $Url -MaxAttempts 2
-                        if ($metaRes.Success) {
-                            $metaFallbackProxy = $detectedFallback
+        $sw1.Stop()
+        $stageTimes["解析元数据"] = $sw1.Elapsed.TotalSeconds
+    } else {
+        if ($adapter["PreferDirectMetadata"]) {
+            $ytDirectArgs = @("--no-update", "--ffmpeg-location", $FfmpegDir)
+            if (Get-AdapterFlag $adapter "NoPlaylist" $false) {
+                $ytDirectArgs += "--no-playlist"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Cookies)) {
+                $ytDirectArgs += @("--cookies", $resolvedCookies)
+            }
+            $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs $ytDirectArgs -TargetUrl $Url -MaxAttempts 2
+            if (-not $metaRes.Success) {
+                if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+                    Write-Host ("[{0}] [1/4] 直连解析失败，尝试通过代理 {1} 解析..." -f (Get-NowStamp), $Proxy.Trim()) -ForegroundColor Yellow
+                    $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs $ytBaseArgs -TargetUrl $Url -MaxAttempts 2
+                } elseif (-not $Direct) {
+                    $errBlob = ($metaRes.Stderr -join " ")
+                    if ($errBlob -match '(?i)getaddrinfo|Failed to resolve|TransportError|timed out|ConnectionError|No video formats found|Unable to download') {
+                        $detectedFallback = Find-LocalProxy
+                        if (-not [string]::IsNullOrWhiteSpace($detectedFallback)) {
+                            Write-Host ("[{0}] [1/4] 直连解析因本机 DNS/网络异常失败，自动切换本地代理 {1} 重试..." -f (Get-NowStamp), $detectedFallback) -ForegroundColor Yellow
+                            $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs ($ytBaseArgs + @("--proxy", $detectedFallback)) -TargetUrl $Url -MaxAttempts 2
+                            if ($metaRes.Success) {
+                                $metaFallbackProxy = $detectedFallback
+                            }
                         }
                     }
                 }
             }
+        } else {
+            $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs $ytBaseArgs -TargetUrl $Url -MaxAttempts 2
         }
-    } else {
-        $metaRes = Invoke-YtDlpMetadata -YtDlpPath $YtDlp -BaseArgs $ytBaseArgs -TargetUrl $Url -MaxAttempts 2
-    }
-    if (-not $metaRes.Success) {
-        $errLine = @($metaRes.Stderr | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1)
-        if ($errLine.Count -eq 0 -and $metaRes.Stderr.Count -gt 0) {
-            $errLine = @($metaRes.Stderr | Select-Object -Last 1)
+        if (-not $metaRes.Success) {
+            $errLine = @($metaRes.Stderr | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1)
+            if ($errLine.Count -eq 0 -and $metaRes.Stderr.Count -gt 0) {
+                $errLine = @($metaRes.Stderr | Select-Object -Last 1)
+            }
+            $errDetail = if ($errLine.Count -gt 0) { [string]$errLine[0] } else { "请检查 URL 或网络连接。" }
+            throw ("解析视频信息失败（EXIT={0}）：{1}" -f $metaRes.ExitCode, $errDetail)
         }
-        $errDetail = if ($errLine.Count -gt 0) { [string]$errLine[0] } else { "请检查 URL 或网络连接。" }
-        throw ("解析视频信息失败（EXIT={0}）：{1}" -f $metaRes.ExitCode, $errDetail)
-    }
-    $jsonRaw = $metaRes.Stdout
-    $sw1.Stop()
-    $stageTimes["解析元数据"] = $sw1.Elapsed.TotalSeconds
+        $jsonRaw = $metaRes.Stdout
+        $sw1.Stop()
+        $stageTimes["解析元数据"] = $sw1.Elapsed.TotalSeconds
 
-    try {
-        $info = ($jsonRaw -join "`n") | ConvertFrom-Json
-    } catch {
-        $firstJsonLine = @($jsonRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
-        if ([string]::IsNullOrWhiteSpace($firstJsonLine)) { throw }
-        $info = $firstJsonLine | ConvertFrom-Json
+        try {
+            $info = ($jsonRaw -join "`n") | ConvertFrom-Json
+        } catch {
+            $firstJsonLine = @($jsonRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
+            if ([string]::IsNullOrWhiteSpace($firstJsonLine)) { throw }
+            $info = $firstJsonLine | ConvertFrom-Json
+        }
     }
     $vid = [string](Get-Prop $info "id" "unknown")
     $extractor = [string](Get-Prop $info "extractor_key" $platformName)
@@ -1309,42 +1343,61 @@ try {
     $hlsPlan = $null
     $useSegmentedHlsSync = $false
     $hlsInspectNote = ""
+    $usedAdapterPlaylist = $false
+    $streamCdnNote = ""
     if ($isHls -and $streamUrl -match '^https?://') {
         $m3u8Text = $null
-        try {
-            $m3u8Text = Get-HttpTextContent -TargetUrl $streamUrl -ProxyUrl $Proxy -ForceDirect ([bool]$Direct) -TimeoutSec 15
-        } catch {
-            $firstErrMsg = $_.Exception.Message
-            if ([string]::IsNullOrWhiteSpace($Proxy) -and (-not $Direct)) {
-                $fallbackM3u8Proxy = if (-not [string]::IsNullOrWhiteSpace($metaFallbackProxy)) { $metaFallbackProxy } else { Find-LocalProxy }
-                if (-not [string]::IsNullOrWhiteSpace($fallbackM3u8Proxy)) {
-                    try {
-                        $m3u8Text = Get-HttpTextContent -TargetUrl $streamUrl -ProxyUrl $fallbackM3u8Proxy -ForceDirect $false -TimeoutSec 15
-                        $Proxy = $fallbackM3u8Proxy.Trim()
-                        $ytBaseArgs += @("--proxy", $Proxy)
-                        Write-Host ("[{0}] [1/4] 直连拉取 HLS 清单失败，自动切换本地代理 {1} 下载..." -f (Get-NowStamp), $Proxy) -ForegroundColor Yellow
-                    } catch {
-                        if ($isVerbose) {
-                            Write-Host ("[{0}] [1/4] HLS 清单预检跳过（回退标准下载）：{1}" -f (Get-NowStamp), $_.Exception.Message) -ForegroundColor DarkGray
+        if ($adapter.ContainsKey("FetchPlaylistText") -and $null -ne $adapter["FetchPlaylistText"]) {
+            $m3u8Text = & $adapter["FetchPlaylistText"] $streamUrl $adapterCtx
+            $usedAdapterPlaylist = $true
+        } else {
+            try {
+                $m3u8Text = Get-HttpTextContent -TargetUrl $streamUrl -ProxyUrl $Proxy -ForceDirect ([bool]$Direct) -TimeoutSec 15
+            } catch {
+                $firstErrMsg = $_.Exception.Message
+                if ([string]::IsNullOrWhiteSpace($Proxy) -and (-not $Direct)) {
+                    $fallbackM3u8Proxy = if (-not [string]::IsNullOrWhiteSpace($metaFallbackProxy)) { $metaFallbackProxy } else { Find-LocalProxy }
+                    if (-not [string]::IsNullOrWhiteSpace($fallbackM3u8Proxy)) {
+                        try {
+                            $m3u8Text = Get-HttpTextContent -TargetUrl $streamUrl -ProxyUrl $fallbackM3u8Proxy -ForceDirect $false -TimeoutSec 15
+                            $Proxy = $fallbackM3u8Proxy.Trim()
+                            $ytBaseArgs += @("--proxy", $Proxy)
+                            Write-Host ("[{0}] [1/4] 直连拉取 HLS 清单失败，自动切换本地代理 {1} 下载..." -f (Get-NowStamp), $Proxy) -ForegroundColor Yellow
+                        } catch {
+                            if ($isVerbose) {
+                                Write-Host ("[{0}] [1/4] HLS 清单预检跳过（回退标准下载）：{1}" -f (Get-NowStamp), $_.Exception.Message) -ForegroundColor DarkGray
+                            }
                         }
+                    } elseif ($isVerbose) {
+                        Write-Host ("[{0}] [1/4] HLS 清单预检跳过（回退标准下载）：{1}" -f (Get-NowStamp), $firstErrMsg) -ForegroundColor DarkGray
                     }
                 } elseif ($isVerbose) {
                     Write-Host ("[{0}] [1/4] HLS 清单预检跳过（回退标准下载）：{1}" -f (Get-NowStamp), $firstErrMsg) -ForegroundColor DarkGray
                 }
-            } elseif ($isVerbose) {
-                Write-Host ("[{0}] [1/4] HLS 清单预检跳过（回退标准下载）：{1}" -f (Get-NowStamp), $firstErrMsg) -ForegroundColor DarkGray
             }
         }
         if (-not [string]::IsNullOrWhiteSpace($m3u8Text)) {
             $parsedHls = Parse-HlsPlaylistGroups -PlaylistUrl $streamUrl -PlaylistText $m3u8Text
             if ((-not $parsedHls.IsMasterPlaylist) -and (-not $parsedHls.HasUnsupportedTags) -and ($parsedHls.TotalSegments -gt 0)) {
                 $hlsPlan = $parsedHls
+                $useSegmentedHlsSync = ($parsedHls.Groups.Count -gt 1) -or $usedAdapterPlaylist
                 if ($parsedHls.Groups.Count -gt 1) {
-                    $useSegmentedHlsSync = $true
                     $hlsInspectNote = ("{0} 片 (时长 {1}, 含 {2} 处 DISCONTINUITY -> 启用分段防音画漂移模式)" -f $parsedHls.TotalSegments, (Format-Span $parsedHls.TotalDuration), $parsedHls.DiscontinuityCount)
+                } elseif ($usedAdapterPlaylist) {
+                    $hlsInspectNote = ("{0} 片 (时长 {1}, 无 DISCONTINUITY -> 启用分段并发下载与对齐封装)" -f $parsedHls.TotalSegments, (Format-Span $parsedHls.TotalDuration))
                 } else {
                     $syncWord = if ($CopyAudio) { "标准纯复制模式 (--copy-audio)" } else { "连续 HLS 音画对齐模式" }
                     $hlsInspectNote = ("{0} 片 (时长 {1}, 无 DISCONTINUITY -> {2})" -f $parsedHls.TotalSegments, (Format-Span $parsedHls.TotalDuration), $syncWord)
+                }
+                if ($usedAdapterPlaylist -and $parsedHls.Groups.Count -gt 0 -and @($parsedHls.Groups[0]).Count -gt 0) {
+                    try {
+                        $segHost = ([System.Uri]([string]$parsedHls.Groups[0][0].Url)).Host
+                        if (-not [string]::IsNullOrWhiteSpace($segHost)) {
+                            $streamCdnNote = " (清单来源: $cdnHost)"
+                            $cdnHost = $segHost
+                            $origHost = $segHost
+                        }
+                    } catch {}
                 }
             }
         }
@@ -1368,7 +1421,7 @@ try {
     Write-Host ("  主播/UP  : {0}{1}" -f $uploader, $(if ($uploadDate) { " | 上传日期: $uploadDate" } else { "" }))
     Write-Host ("  视频时长 : {0} ({1:N0}s) | 选用画质: {2} ({3}) | 协议: {4}" -f $durationStr, $durationSec, $chosenFmtId, $chosenRes, $(if ($isHls) { "HLS(m3u8)" } else { $chosenProto }))
     Write-Host ("  可用格式 : {0}" -f $fmtSummary)
-    Write-Host ("  流节点   : {0}{1}" -f $cdnHost, $(if ($origHost -ne $cdnHost) { " (已从 $origHost 切换)" } else { "" }))
+    Write-Host ("  流节点   : {0}{1}{2}" -f $cdnHost, $(if ($origHost -ne $cdnHost) { " (已从 $origHost 切换)" } else { "" }), $streamCdnNote)
     if (-not [string]::IsNullOrWhiteSpace($hlsInspectNote)) {
         Write-Host ("  HLS 切片 : {0}" -f $hlsInspectNote) -ForegroundColor $(if ($useSegmentedHlsSync) { "Cyan" } else { "Gray" })
     }

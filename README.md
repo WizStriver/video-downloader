@@ -1,6 +1,6 @@
 # Video Downloader（多平台便携视频下载工具集）
 
-自包含的多平台视频下载与音画同步封装工具仓库：内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需额外配置系统环境变量即可开箱使用。采用可扩展的平台适配器架构，目前已内置专属优化支持 **虎牙（Huya）** 与 **X / Twitter**，后续可平滑扩展 Bilibili、抖音、YouTube 等平台。
+自包含的多平台视频下载与音画同步封装工具仓库：内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需额外配置系统环境变量即可开箱使用。采用可扩展的平台适配器架构，目前已内置专属优化支持 **虎牙（Huya）**、**X / Twitter** 与 **798 直播雷达（798.moe）**，后续可平滑扩展 Bilibili、抖音、YouTube 等平台。
 
 ## 目录结构
 
@@ -12,6 +12,7 @@ video-downloader/
 │   ├── download.ps1            # 统一多平台下载、进度展示、无损封装与校验入口
 │   ├── set_proxy.ps1           # 可选：当前会话代理环境变量开关脚本
 │   └── platforms/
+│       ├── 798moe.ps1          # 798 直播雷达适配（Chrome CDP 会话解析 / 虎牙 CDN 切片直连）
 │       ├── huya.ps1            # 虎牙平台专属适配（直连解析 / 阿里云 CDN 优选）
 │       └── x.ps1               # X / Twitter 平台专属适配（本地代理探测 / 单推文隔离 / 音画合一 MP4 优先）
 └── tools/
@@ -26,6 +27,7 @@ video-downloader/
 | --- | --- | --- |
 | 虎牙 (`huya.com`) | ✅ 已内置专属优化 | 默认直连解析元数据、优选阿里云 CDN、HLS 无损封装 |
 | X / Twitter (`x.com` / `twitter.com`) | ✅ 已内置专属优化 | 自动探测本地代理、`--no-playlist` 单视频隔离、优先音画合一 MP4、支持 `-c cookies.txt` |
+| 798 直播雷达 (`798.moe`) | ✅ 已内置专属优化 | 自动读取 Chrome `DevToolsActivePort` / `--cdp` 解析回放元数据与 HLS 清单，直连虎牙 CDN 切片高并发下载与防漂移封装 |
 | 其他 `yt-dlp` 支持站点 | 🔧 通用模式支持 | 未命中专属适配器时自动按通用模式解析与下载，后续可按需添加专属适配 |
 
 新增平台适配只需在 `scripts/platforms/` 下添加一个 `.ps1` 文件（例如 `bilibili.ps1`），返回包含 `Name`、`DisplayName`、`Match`、`PreferDirectMetadata`、`AutoDetectLocalProxy`、`NoPlaylist`、`PreferMuxedFormats`、`OptimizeStreamUrl` 等字段的哈希表即可，[download.ps1](scripts/download.ps1) 会自动扫描加载。
@@ -45,6 +47,9 @@ download.bat "https://www.huya.com/video/play/1234567890.html"
 
 :: X / Twitter：只传链接（自动探测本地代理 + 弹窗选目录 + 列出音画合一 MP4 分辨率）
 download.bat "https://x.com/example_user/status/1234567890123456789/video/1"
+
+:: 798 直播雷达：只传回放链接（复用已开启远程调试的 Chrome 会话，直连虎牙 CDN 并发下载）
+download.bat "https://798.moe/cut/example_streamer?replay=1234"
 
 :: 只指定分辨率（仍弹窗选目录）
 download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P
@@ -78,6 +83,7 @@ download.bat --quality=720P --out "D:\Videos" --dry-run "https://www.huya.com/vi
 | `-p`, `--proxy`, `-Proxy` | 代理地址（如 `http://127.0.0.1:7890`） | 虎牙直连；X 自动探测环境变量/系统代理/`7890`/`7897`/`10809`/`10808` |
 | `--direct`, `-Direct` | 强制直连，禁用本地代理自动探测 | 关闭 |
 | `-c`, `--cookies`, `-Cookies` | 指定 Netscape 格式 `cookies.txt` 文件路径 | 无 |
+| `--cdp`, `-Cdp` | 指定 Chrome CDP 调试地址（用于 `798.moe`，如 `http://127.0.0.1:9222`） | 自动读取 Chrome `DevToolsActivePort` |
 | `-t`, `--threads`, `-Threads` | 并发下载线程数 | `24` |
 | `--no-dialog`, `-NoDialog` | 禁止弹窗与交互提示（使用 `shell:Downloads` + 最高画质） | 关闭 |
 | `--keep-ts`, `-KeepTs` | HLS 封装完成后保留原始 `.ts` 临时分片/文件 | 关闭 |
