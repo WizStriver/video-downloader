@@ -3,7 +3,7 @@
     多平台视频下载与音画同步 Fast-Start MP4 封装脚本
 .DESCRIPTION
     使用仓库内置的便携版 yt-dlp 与 FFmpeg (ffmpeg / ffprobe)，自动识别平台并加载
-    scripts\platforms\*.ps1 平台适配规则（目前已内置虎牙、X/Twitter，其他站点走通用模式）。
+    scripts\platforms\*.ps1 平台适配规则（内置虎牙、X/Twitter、798.moe、抖音，其他站点走通用模式）。
     支持 HLS #EXT-X-DISCONTINUITY 分段高并发下载与分片重连时间戳对齐，保留视频无损直拷，
     完成后校验音画同步与轨道信息并输出 Fast-Start MP4。
 #>
@@ -591,7 +591,7 @@ function Show-Usage {
     Write-Host "  -p, --proxy <地址>       代理地址，如 http://127.0.0.1:7890（虎牙默认直连，X 自动探测本地代理）"
     Write-Host "  --direct                 强制直连，禁用本地代理自动探测"
     Write-Host "  -c, --cookies <文件>     传入 cookies.txt（用于登录/年龄限制视频）"
-    Write-Host "  --cdp <地址>             指定 Chrome CDP 调试地址（用于 798.moe，默认自动探测 DevToolsActivePort）"
+    Write-Host "  --cdp <地址>             798.moe 的 Chrome CDP 地址或抖音的本机 chrome-cdp-relay 地址（默认读取 DevToolsActivePort）"
     Write-Host "  -t, --threads <数量>     并发下载线程数（默认 24）"
     Write-Host "  --no-dialog              禁止一切交互弹窗（自动使用系统“下载”目录 + 最高画质）"
     Write-Host "  --keep-ts                HLS 封装完成后保留原始 .ts 临时分片/文件"
@@ -602,7 +602,8 @@ function Show-Usage {
     Write-Host "  -h, --help, /?           显示本帮助信息"
     Write-Host ""
     Write-Host "说明:" -ForegroundColor Cyan
-    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter、798 直播雷达 (798.moe)，其他 yt-dlp 支持平台自动走通用模式"
+    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter、798 直播雷达 (798.moe)、抖音 (Douyin)，其他 yt-dlp 支持平台自动走通用模式"
+    Write-Host "  - 抖音支持 /video/作品ID 和带 modal_id 的搜索页。请先运行 chrome-cdp-relay 的 ensure_cdp_relay.py 并授权。"
     Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Cookies / -Cdp / -Direct / -NoDialog / -DryRun 等）"
     Write-Host "  - 也兼容裸传位置参数（目录 / 常见画质简写 / 代理地址）"
     Write-Host ""
@@ -610,6 +611,8 @@ function Show-Usage {
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html"'
     Write-Host '  download.bat "https://x.com/example_user/status/1234567890123456789/video/1"'
     Write-Host '  download.bat "https://798.moe/cut/example_streamer?replay=1234"'
+    Write-Host '  download.bat "https://www.douyin.com/search/example?modal_id=1234567890123456789" -q best'
+    Write-Host '  download.bat "https://www.douyin.com/video/1234567890123456789" -q 720P'
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P -o "D:\Videos"'
     Write-Host '  download.bat -p "http://127.0.0.1:7890" -t 16 "https://www.huya.com/video/play/1234567890.html"'
     Write-Host '  download.bat --quality=720P --out "D:\Videos" --no-dialog "https://www.huya.com/video/play/1234567890.html"'
@@ -1312,6 +1315,7 @@ try {
     $origHost = ([System.Uri]$origUrl).Host
     $streamUrl = & $adapter["OptimizeStreamUrl"] $origUrl ([bool]$NoCdnOptimize)
     $cdnHost = ([System.Uri]$streamUrl).Host
+    $hideStreamUrl = Get-AdapterFlag $adapter "HideStreamUrl" $false
 
     if ((-not [string]::IsNullOrWhiteSpace($metaFallbackProxy)) -and [string]::IsNullOrWhiteSpace($Proxy) -and (-not $Direct) -and (-not [string]::IsNullOrWhiteSpace($cdnHost))) {
         try {
@@ -1439,7 +1443,8 @@ try {
         Write-Host "  ffprobe: $Ffprobe"
         Write-Host "  tempDl : $(if ($useSegmentedHlsSync) { $hlsSegDir } else { $tempDownloadPath })"
         Write-Host "  tempMp4: $tmpMp4"
-        Write-Host "  stream : $streamUrl"
+        $displayUrl = if ($hideStreamUrl) { "https://$cdnHost/..." } else { $streamUrl }
+        Write-Host "  stream : $displayUrl"
         exit 0
     }
 
@@ -1612,7 +1617,10 @@ try {
             "-o", $tempDownloadPath,
             $streamUrl
         )
-        if ($isVerbose) {
+        if ($hideStreamUrl) {
+            # yt-dlp 的普通日志和 -v 都会打印带签名的播放地址。
+            $dlArgs = @("--quiet", "--progress") + $dlArgs
+        } elseif ($isVerbose) {
             $dlArgs = @("-v") + $dlArgs
         }
 
@@ -1701,6 +1709,9 @@ try {
                         Set-ConsoleTitleSafe ("[{0}] {1} | 剩余 {2}{3} - VideoDL" -f $pctText.Trim(), $instSpdText, $etaText, $fragText)
                     }
                 } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
+                    if ($hideStreamUrl) {
+                        $line = $line -replace 'https?://\S+', "https://$cdnHost/..." -replace '\?[\w-]+=\S+', '?...'
+                    }
                     if ($canInPlace) {
                         Clear-InPlaceProgress
                     }

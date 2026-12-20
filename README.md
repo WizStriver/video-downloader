@@ -1,6 +1,6 @@
 # Video Downloader（多平台便携视频下载工具集）
 
-自包含的多平台视频下载与音画同步封装工具仓库：内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需额外配置系统环境变量即可开箱使用。采用可扩展的平台适配器架构，目前已内置专属优化支持 **虎牙（Huya）**、**X / Twitter** 与 **798 直播雷达（798.moe）**，后续可平滑扩展 Bilibili、抖音、YouTube 等平台。
+仓库内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需配置这些工具的系统环境变量。现有平台适配器支持 **虎牙（Huya）**、**X / Twitter**、**798 直播雷达（798.moe）** 和 **抖音（Douyin）**。抖音解析另需本机已授权的 `chrome-cdp-relay`。
 
 ## 目录结构
 
@@ -10,9 +10,11 @@ video-downloader/
 ├── downloads/                  # 预留本地下载目录（已忽略媒体文件）
 ├── scripts/
 │   ├── download.ps1            # 统一多平台下载、进度展示、无损封装与校验入口
+│   ├── chrome-cdp-relay.ps1    # 通过本机中继在临时 Chrome 标签页内查询数据
 │   ├── set_proxy.ps1           # 可选：当前会话代理环境变量开关脚本
 │   └── platforms/
 │       ├── 798moe.ps1          # 798 直播雷达适配（Chrome CDP 会话解析 / 虎牙 CDN 切片直连）
+│       ├── douyin.ps1          # 抖音搜索页与视频直链适配
 │       ├── huya.ps1            # 虎牙平台专属适配（直连解析 / 阿里云 CDN 优选）
 │       └── x.ps1               # X / Twitter 平台专属适配（本地代理探测 / 单推文隔离 / 音画合一 MP4 优先）
 └── tools/
@@ -28,6 +30,7 @@ video-downloader/
 | 虎牙 (`huya.com`) | ✅ 已内置专属优化 | 默认直连解析元数据、优选阿里云 CDN、HLS 无损封装 |
 | X / Twitter (`x.com` / `twitter.com`) | ✅ 已内置专属优化 | 自动探测本地代理、`--no-playlist` 单视频隔离、优先音画合一 MP4、支持 `-c cookies.txt` |
 | 798 直播雷达 (`798.moe`) | ✅ 已内置专属优化 | 自动读取 Chrome `DevToolsActivePort` / `--cdp` 解析回放元数据与 HLS 清单，直连虎牙 CDN 切片高并发下载与防漂移封装 |
+| 抖音 (`douyin.com`) | ✅ 已内置专属优化 | 从搜索页的 `modal_id` 或视频直链提取作品 ID，复用本机 `chrome-cdp-relay` 获取各画质 MP4 |
 | 其他 `yt-dlp` 支持站点 | 🔧 通用模式支持 | 未命中专属适配器时自动按通用模式解析与下载，后续可按需添加专属适配 |
 
 新增平台适配只需在 `scripts/platforms/` 下添加一个 `.ps1` 文件（例如 `bilibili.ps1`），返回包含 `Name`、`DisplayName`、`Match`、`PreferDirectMetadata`、`AutoDetectLocalProxy`、`NoPlaylist`、`PreferMuxedFormats`、`OptimizeStreamUrl` 等字段的哈希表即可，[download.ps1](scripts/download.ps1) 会自动扫描加载。
@@ -73,6 +76,18 @@ download.bat --quality=720P --out "D:\Videos" --dry-run "https://www.huya.com/vi
 .\scripts\download.ps1 -Url "https://x.com/example_user/status/1234567890123456789/video/1" -o ".\downloads" -v
 ```
 
+### 下载抖音单条视频
+
+1. 打开日常使用的 Chrome，确认目标视频可播放。先运行本机 `chrome-cdp-relay` 提供的 `ensure_cdp_relay.py`，按 Chrome 提示授权。该中继需单独安装，下载器不导出浏览器 Cookie。
+2. 从搜索结果中打开具体作品，复制带 `modal_id` 的链接，或直接复制 `/video/作品ID` 链接。仅有关键词的搜索页不支持批量下载。下例中的作品 ID 需替换为实际值。
+
+```bat
+download.bat "https://www.douyin.com/search/example?modal_id=1234567890123456789" -o ".\downloads" -q best --no-dialog
+download.bat "https://www.douyin.com/video/1234567890123456789" --dry-run
+```
+
+下载器从 Chrome 的 `DevToolsActivePort` 读取端口并校验中继。也可以用 `--cdp` 传入中继实际返回的 `httpEndpoint`、`wsEndpoint` 或端口号。解析时会临时打开后台作品页，核对作品 ID 后关闭该标签页。支持详情页提供的 `douyinvod.com` HTTPS MP4 视频流，默认日志隐藏临时播放地址。若解析失败，请确认中继已连接，并在 Chrome 内检查该作品能否正常播放。
+
 ### 全部参数一览
 
 | 短参 / 长参 / PowerShell 参数 | 说明 | 默认值 |
@@ -83,7 +98,7 @@ download.bat --quality=720P --out "D:\Videos" --dry-run "https://www.huya.com/vi
 | `-p`, `--proxy`, `-Proxy` | 代理地址（如 `http://127.0.0.1:7890`） | 虎牙直连；X 自动探测环境变量/系统代理/`7890`/`7897`/`10809`/`10808` |
 | `--direct`, `-Direct` | 强制直连，禁用本地代理自动探测 | 关闭 |
 | `-c`, `--cookies`, `-Cookies` | 指定 Netscape 格式 `cookies.txt` 文件路径 | 无 |
-| `--cdp`, `-Cdp` | 指定 Chrome CDP 调试地址（用于 `798.moe`，如 `http://127.0.0.1:9222`） | 自动读取 Chrome `DevToolsActivePort` |
+| `--cdp`, `-Cdp` | 指定 `798.moe` 的 Chrome CDP 地址或抖音的本机 `chrome-cdp-relay` 地址 | 自动读取 Chrome `DevToolsActivePort` |
 | `-t`, `--threads`, `-Threads` | 并发下载线程数 | `24` |
 | `--no-dialog`, `-NoDialog` | 禁止弹窗与交互提示（使用 `shell:Downloads` + 最高画质） | 关闭 |
 | `--keep-ts`, `-KeepTs` | HLS 封装完成后保留原始 `.ts` 临时分片/文件 | 关闭 |
