@@ -434,10 +434,41 @@ function Get-FormatHeight {
     return 0
 }
 
+function Get-VideoCodecRank {
+    param($Fmt)
+    $vc = ([string](Get-Prop $Fmt "vcodec" "")).ToLowerInvariant()
+    if ($vc -match '^(avc|h264)') { return 3 }
+    if ($vc -match '^(hev|hvc|hevc|h265)') { return 2 }
+    if ($vc -match '^(av01|av1|vp0?9)') { return 1 }
+    return 0
+}
+
+function Get-BestAudioFormat {
+    param($RawFormats)
+    $audioCandidates = @($RawFormats | Where-Object {
+        $u = [string](Get-Prop $_ "url" "")
+        $vc = [string](Get-Prop $_ "vcodec" "")
+        $ac = [string](Get-Prop $_ "acodec" "")
+        (-not [string]::IsNullOrWhiteSpace($u)) -and ($vc -eq "none") -and (-not [string]::IsNullOrWhiteSpace($ac)) -and ($ac -ne "none")
+    })
+    if ($audioCandidates.Count -eq 0) {
+        return $null
+    }
+    $sorted = @($audioCandidates | Sort-Object `
+        @{ Expression = {
+            $a = Try-Double ([string](Get-Prop $_ "abr" ""))
+            if ($null -eq $a) { $a = Try-Double ([string](Get-Prop $_ "tbr" "")) }
+            if ($null -ne $a) { $a } else { 0.0 }
+        }; Descending = $true }, `
+        @{ Expression = { if (([string](Get-Prop $_ "ext" "")) -ieq "m4a") { 1 } else { 0 } }; Descending = $true })
+    return $sorted[0]
+}
+
 function Get-SelectableFormats {
     param(
         $RawFormats,
-        [bool]$PreferMuxed = $false
+        [bool]$PreferMuxed = $false,
+        [bool]$PreferAvc = $false
     )
     $withUrl = @($RawFormats | Where-Object {
         $u = [string](Get-Prop $_ "url" "")
@@ -456,10 +487,18 @@ function Get-SelectableFormats {
             $candidates = $muxed
         }
     }
-    $sorted = @($candidates | Sort-Object `
-        @{ Expression = { Get-FormatHeight $_ }; Descending = $true }, `
-        @{ Expression = { $t = Try-Double ([string](Get-Prop $_ "tbr" "")); if ($null -ne $t) { $t } else { 0.0 } }; Descending = $true }, `
-        @{ Expression = { $f = Try-Double ([string](Get-Prop $_ "fps" "")); if ($null -ne $f) { $f } else { 0.0 } }; Descending = $true })
+    if ($PreferAvc) {
+        $sorted = @($candidates | Sort-Object `
+            @{ Expression = { Get-FormatHeight $_ }; Descending = $true }, `
+            @{ Expression = { Get-VideoCodecRank $_ }; Descending = $true }, `
+            @{ Expression = { $t = Try-Double ([string](Get-Prop $_ "tbr" "")); if ($null -ne $t) { $t } else { 0.0 } }; Descending = $true }, `
+            @{ Expression = { $f = Try-Double ([string](Get-Prop $_ "fps" "")); if ($null -ne $f) { $f } else { 0.0 } }; Descending = $true })
+    } else {
+        $sorted = @($candidates | Sort-Object `
+            @{ Expression = { Get-FormatHeight $_ }; Descending = $true }, `
+            @{ Expression = { $t = Try-Double ([string](Get-Prop $_ "tbr" "")); if ($null -ne $t) { $t } else { 0.0 } }; Descending = $true }, `
+            @{ Expression = { $f = Try-Double ([string](Get-Prop $_ "fps" "")); if ($null -ne $f) { $f } else { 0.0 } }; Descending = $true })
+    }
     return $sorted
 }
 
@@ -493,8 +532,11 @@ function Format-OptionLine {
     if ($null -ne $fs -and $fs -ge 102400) {
         $extras.Add((Format-Size $fs))
     }
+    $vcodec = [string](Get-Prop $Fmt "vcodec" "")
     $acodec = [string](Get-Prop $Fmt "acodec" "")
-    if ($acodec -eq "none") {
+    if ($vcodec -eq "none" -and -not [string]::IsNullOrWhiteSpace($acodec) -and $acodec -ne "none") {
+        $extras.Add("[仅音频]")
+    } elseif ($acodec -eq "none") {
         $extras.Add("[仅视频]")
     }
     $extraText = if ($extras.Count -gt 0) { " | " + ($extras -join ", ") } else { "" }
@@ -507,7 +549,8 @@ function Resolve-SelectedFormat {
         [object[]]$Formats,
         [string]$RequestedQuality,
         [bool]$AllowPrompt,
-        [bool]$IsDryRun
+        [bool]$IsDryRun,
+        [object[]]$RawFormats = @()
     )
     $Formats = @($Formats | Where-Object { $null -ne $_ })
     if ($Formats.Count -eq 0) {
@@ -516,6 +559,13 @@ function Resolve-SelectedFormat {
 
     if (-not [string]::IsNullOrWhiteSpace($RequestedQuality)) {
         $q = $RequestedQuality.Trim()
+        if ($q -match '^(?i)(audio|bestaudio)$') {
+            $bestAudio = Get-BestAudioFormat -RawFormats $RawFormats
+            if ($null -ne $bestAudio) {
+                return $bestAudio
+            }
+            throw "未在视频元数据中找到独立音轨。"
+        }
         if ($q -match '^(?i)best$') {
             return $Formats[0]
         }
@@ -546,6 +596,9 @@ function Resolve-SelectedFormat {
     Write-Host ("[{0}] 查询到以下可选分辨率/格式：" -f (Get-NowStamp)) -ForegroundColor Cyan
     for ($i = 0; $i -lt $Formats.Count; $i++) {
         Write-Host (Format-OptionLine -Fmt $Formats[$i] -Index ($i + 1) -IsDefault ($i -eq 0))
+    }
+    if (([string](Get-Prop $Formats[0] "acodec" "")) -eq "none" -and $null -ne (Get-BestAudioFormat -RawFormats $RawFormats)) {
+        Write-Host ("[{0}] 提示：检测到音画分离流，选中视频画质后将自动搭配最佳音轨无损合并；传入 -q audio 可仅下载纯音频。" -f (Get-NowStamp)) -ForegroundColor DarkCyan
     }
 
     if ($Formats.Count -eq 1) {
@@ -587,7 +640,7 @@ function Show-Usage {
     Write-Host "常用参数（顺序任意，可只传一个或自由组合）:" -ForegroundColor Cyan
     Write-Host "  -u, --url <URL>          视频链接（也可直接裸传，无需写 -u）"
     Write-Host "  -o, --out <目录>         保存目录（不传时默认弹出 Windows 文件夹选择窗口）"
-    Write-Host "  -q, --quality <画质>     分辨率或格式ID（如 1080P/720P/4K/best；不传时查询后手动选择）"
+    Write-Host "  -q, --quality <画质>     分辨率或格式ID（如 1080P/720P/4K/best/audio；不传时查询后手动选择）"
     Write-Host "  -p, --proxy <地址>       代理地址，如 http://127.0.0.1:7890（虎牙默认直连，X 自动探测本地代理）"
     Write-Host "  --direct                 强制直连，禁用本地代理自动探测"
     Write-Host "  -c, --cookies <文件>     传入 cookies.txt（用于登录/年龄限制视频）"
@@ -602,8 +655,9 @@ function Show-Usage {
     Write-Host "  -h, --help, /?           显示本帮助信息"
     Write-Host ""
     Write-Host "说明:" -ForegroundColor Cyan
-    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter、798 直播雷达 (798.moe)、抖音 (Douyin)，其他 yt-dlp 支持平台自动走通用模式"
+    Write-Host "  - 目前内置专属优化平台: 虎牙 (Huya)、X / Twitter、798 直播雷达 (798.moe)、抖音 (Douyin)、哔哩哔哩 (Bilibili)，其他 yt-dlp 支持平台自动走通用模式"
     Write-Host "  - 抖音支持 /video/作品ID 和带 modal_id 的搜索页。请先运行 chrome-cdp-relay 的 ensure_cdp_relay.py 并授权。"
+    Write-Host "  - B 站及 DASH 音画分离流会自动搭配最佳音轨无损合并；传入 -q audio 可仅下载纯音频。"
     Write-Host "  - 兼容 PowerShell 风格参数（-OutDir / -Quality / -Proxy / -Cookies / -Cdp / -Direct / -NoDialog / -DryRun 等）"
     Write-Host "  - 也兼容裸传位置参数（目录 / 常见画质简写 / 代理地址）"
     Write-Host ""
@@ -611,6 +665,8 @@ function Show-Usage {
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html"'
     Write-Host '  download.bat "https://x.com/example_user/status/1234567890123456789/video/1"'
     Write-Host '  download.bat "https://798.moe/cut/example_streamer?replay=1234"'
+    Write-Host '  download.bat "https://www.bilibili.com/video/BV1xx411c7mD"'
+    Write-Host '  download.bat "https://www.bilibili.com/video/BV1xx411c7mD" -q audio'
     Write-Host '  download.bat "https://www.douyin.com/search/example?modal_id=1234567890123456789" -q best'
     Write-Host '  download.bat "https://www.douyin.com/video/1234567890123456789" -q 720P'
     Write-Host '  download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P -o "D:\Videos"'
@@ -708,7 +764,7 @@ function Parse-CliTokens {
                 if ($tok.StartsWith("-")) {
                     throw "未知参数: $tok（运行 -h 查看帮助）"
                 }
-                if ($tok -match '^(?i)(1080P|720P|480P|360P|1440P|2K|2160P|4K|best)$' -and [string]::IsNullOrWhiteSpace($script:Quality)) {
+                if ($tok -match '^(?i)(1080P|720P|480P|360P|1440P|2K|2160P|4K|best|audio|bestaudio)$' -and [string]::IsNullOrWhiteSpace($script:Quality)) {
                     $script:Quality = $tok
                 } elseif ($tok -match '^(?i)(https?|socks4|socks5)://') {
                     if ([string]::IsNullOrWhiteSpace($script:Url)) {
@@ -1082,6 +1138,8 @@ $totalWatch = [System.Diagnostics.Stopwatch]::StartNew()
 $stageTimes = [ordered]@{}
 $currentStage = "初始化"
 $tempDownloadPath = $null
+$tempCookieFile = $null
+$autoCookieLabel = ""
 $retryCount = 0
 $adapter = $null
 
@@ -1159,6 +1217,24 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
         $ytBaseArgs += @("--proxy", $Proxy.Trim())
     }
+    if ([string]::IsNullOrWhiteSpace($Cookies) -and $adapter.ContainsKey("PrepareCookies") -and $null -ne $adapter["PrepareCookies"]) {
+        $ckRes = & $adapter["PrepareCookies"] @{
+            Cdp           = $Cdp
+            Cookies       = $Cookies
+            NoCdnOptimize = [bool]$NoCdnOptimize
+            Verbose       = $isVerbose
+            TargetUrl     = $Url
+        }
+        if ($null -ne $ckRes -and -not [string]::IsNullOrWhiteSpace([string]$ckRes["Path"])) {
+            $resolvedCookies = [string]$ckRes["Path"]
+            $Cookies = $resolvedCookies
+            if ($ckRes["Temporary"]) {
+                $tempCookieFile = $resolvedCookies
+            }
+            $autoCookieLabel = [string]$ckRes["Label"]
+        }
+    }
+
     if (-not [string]::IsNullOrWhiteSpace($Cookies)) {
         if (-not (Test-Path -LiteralPath $Cookies)) {
             throw "指定的 Cookie 文件不存在: $Cookies"
@@ -1194,6 +1270,9 @@ try {
     $dirNote = if ($wouldPromptDir) { " [DryRun 未弹窗；实际运行将弹窗选择，起始为此目录]" } else { "" }
     Write-Host ("  输出目录 : {0}{1}{2}" -f $resolvedOutDir, $(if ($null -ne $freeBytesStart) { " (可用空间: $(Format-Size $freeBytesStart))" } else { "" }), $dirNote)
     Write-Host ("  内置工具 : yt-dlp v{0} | ffmpeg | ffprobe" -f $ytVer)
+    if (-not [string]::IsNullOrWhiteSpace($autoCookieLabel)) {
+        Write-Host ("  会话态   : {0}" -f $autoCookieLabel) -ForegroundColor DarkCyan
+    }
     if ($isVerbose) {
         Write-Host ("  工具路径 : yt-dlp ={0}" -f $YtDlp) -ForegroundColor DarkGray
         Write-Host ("             ffmpeg ={0}" -f $Ffmpeg) -ForegroundColor DarkGray
@@ -1289,11 +1368,12 @@ try {
 
     $rawFormats = @(Get-Prop $info "formats" @())
     $preferMuxed = (Get-AdapterFlag $adapter "PreferMuxedFormats" $false) -and (-not $NoCdnOptimize)
-    $formats = @(Get-SelectableFormats -RawFormats $rawFormats -PreferMuxed $preferMuxed)
+    $preferAvc = (Get-AdapterFlag $adapter "PreferAvc" $false) -and (-not $NoCdnOptimize)
+    $formats = @(Get-SelectableFormats -RawFormats $rawFormats -PreferMuxed $preferMuxed -PreferAvc $preferAvc)
     $isInputRedirected = $false
     try { $isInputRedirected = [Console]::IsInputRedirected } catch { $isInputRedirected = $false }
     $allowQualityPrompt = (-not $DryRun) -and (-not $NoDialog) -and [Environment]::UserInteractive -and (-not $isInputRedirected)
-    $fmt = Resolve-SelectedFormat -Formats $formats -RequestedQuality $Quality -AllowPrompt $allowQualityPrompt -IsDryRun ([bool]$DryRun)
+    $fmt = Resolve-SelectedFormat -Formats $formats -RequestedQuality $Quality -AllowPrompt $allowQualityPrompt -IsDryRun ([bool]$DryRun) -RawFormats $rawFormats
     if ($null -eq $fmt) {
         Write-Host ("[{0}] 用户取消了分辨率选择，下载已终止。" -f (Get-NowStamp)) -ForegroundColor Yellow
         exit 0
@@ -1304,6 +1384,14 @@ try {
     $chosenProto = [string](Get-Prop $fmt "protocol" "")
     $chosenExt = [string](Get-Prop $fmt "ext" "mp4")
     if ([string]::IsNullOrWhiteSpace($chosenExt)) { $chosenExt = "mp4" }
+    $chosenVcodec = [string](Get-Prop $fmt "vcodec" "")
+    $chosenAcodec = [string](Get-Prop $fmt "acodec" "")
+    $isAudioOnly = ($chosenVcodec -eq "none") -and (-not [string]::IsNullOrWhiteSpace($chosenAcodec)) -and ($chosenAcodec -ne "none")
+    $isVideoOnly = ($chosenAcodec -eq "none") -and (-not [string]::IsNullOrWhiteSpace($chosenVcodec)) -and ($chosenVcodec -ne "none")
+    $pairedAudioFmt = if ($isVideoOnly) { Get-BestAudioFormat -RawFormats $rawFormats } else { $null }
+    $needsDashMerge = ($isVideoOnly -and $null -ne $pairedAudioFmt)
+    $usedCustomResolver = ($adapter.ContainsKey("ResolveMetadata") -and $null -ne $adapter["ResolveMetadata"])
+    $usePageExtractorDownload = (-not $usedCustomResolver) -and (-not (($chosenProto -match 'm3u8') -or ([string](Get-Prop $fmt "url" "") -match '\.m3u8(\?|$)'))) -and ($needsDashMerge -or $isAudioOnly -or (Get-AdapterFlag $adapter "UsePageUrlForDownload" $false))
 
     $fmtSummary = ($formats | ForEach-Object {
         $fid = [string](Get-Prop $_ "format_id" "?")
@@ -1339,7 +1427,7 @@ try {
 
     $rawTs    = Join-Path $resolvedOutDir "${platformName}_$vid.raw.ts"
     $tmpMp4   = Join-Path $resolvedOutDir "${platformName}_$vid.tmp.mp4"
-    $finalExt = if ($isHls -or $chosenExt -eq "mp4") { "mp4" } else { $chosenExt }
+    $finalExt = if ($isAudioOnly) { $chosenExt } elseif ($isHls -or $needsDashMerge -or $chosenExt -eq "mp4") { "mp4" } else { $chosenExt }
     $finalOut = Join-Path $resolvedOutDir "$safeTitle [$vid].$finalExt"
     $tempDownloadPath = if ($isHls) { $rawTs } elseif ($finalExt -eq "mp4") { $tmpMp4 } else { Join-Path $resolvedOutDir "${platformName}_$vid.tmp.$finalExt" }
 
@@ -1426,6 +1514,16 @@ try {
     Write-Host ("  视频时长 : {0} ({1:N0}s) | 选用画质: {2} ({3}) | 协议: {4}" -f $durationStr, $durationSec, $chosenFmtId, $chosenRes, $(if ($isHls) { "HLS(m3u8)" } else { $chosenProto }))
     Write-Host ("  可用格式 : {0}" -f $fmtSummary)
     Write-Host ("  流节点   : {0}{1}{2}" -f $cdnHost, $(if ($origHost -ne $cdnHost) { " (已从 $origHost 切换)" } else { "" }), $streamCdnNote)
+    if ($needsDashMerge) {
+        $aId = [string](Get-Prop $pairedAudioFmt "format_id" "?")
+        $aExt = [string](Get-Prop $pairedAudioFmt "ext" "m4a")
+        $aRate = Try-Double ([string](Get-Prop $pairedAudioFmt "abr" ""))
+        if ($null -eq $aRate) { $aRate = Try-Double ([string](Get-Prop $pairedAudioFmt "tbr" "")) }
+        $aRateTxt = if ($null -ne $aRate -and $aRate -gt 0) { (", {0:N0}kbps" -f $aRate) } else { "" }
+        Write-Host ("  音画合并 : 自动搭配音轨 {0} ({1}{2}) -> FFmpeg 无损合流 MP4" -f $aId, $aExt, $aRateTxt) -ForegroundColor Cyan
+    } elseif ($isAudioOnly) {
+        Write-Host ("  输出模式 : 纯音频 ({0})" -f $finalExt) -ForegroundColor Cyan
+    }
     if (-not [string]::IsNullOrWhiteSpace($hlsInspectNote)) {
         Write-Host ("  HLS 切片 : {0}" -f $hlsInspectNote) -ForegroundColor $(if ($useSegmentedHlsSync) { "Cyan" } else { "Gray" })
     }
@@ -1443,6 +1541,11 @@ try {
         Write-Host "  ffprobe: $Ffprobe"
         Write-Host "  tempDl : $(if ($useSegmentedHlsSync) { $hlsSegDir } else { $tempDownloadPath })"
         Write-Host "  tempMp4: $tmpMp4"
+        if ($needsDashMerge) {
+            Write-Host "  mode   : yt-dlp DASH merge ($chosenFmtId+$($pairedAudioFmt.format_id))"
+        } elseif ($isAudioOnly) {
+            Write-Host "  mode   : yt-dlp audio-only ($chosenFmtId)"
+        }
         $displayUrl = if ($hideStreamUrl) { "https://$cdnHost/..." } else { $streamUrl }
         Write-Host "  stream : $displayUrl"
         exit 0
@@ -1604,6 +1707,16 @@ try {
         }
         $dlFileSize = [long]$dlState.DownloadedBytes
     } else {
+        $dlFormatArgs = @()
+        $dlTargetUrl = $streamUrl
+        if ($usePageExtractorDownload) {
+            $ytFormatSpec = if ($needsDashMerge) { "$chosenFmtId+$($pairedAudioFmt.format_id)" } else { $chosenFmtId }
+            $dlFormatArgs = @("-f", $ytFormatSpec)
+            if ($needsDashMerge) {
+                $dlFormatArgs += @("--merge-output-format", "mp4", "--postprocessor-args", "Merger+ffmpeg_o:-movflags +faststart")
+            }
+            $dlTargetUrl = $Url
+        }
         $dlArgs = $ytBaseArgs + @(
             "-N", $Threads,
             "--retries", "15",
@@ -1613,9 +1726,10 @@ try {
             "--progress-delta", "0.5",
             "--console-title",
             "--progress-template", "download:VPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.elapsed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
-            "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - VideoDL",
+            "--progress-template", "download-title:[%(progress._percent_str)s] %(progress._speed_str)s ETA %(progress._eta_str)s (%(progress.fragment_index)s/%(progress.fragment_count)s) - VideoDL"
+        ) + $dlFormatArgs + @(
             "-o", $tempDownloadPath,
-            $streamUrl
+            $dlTargetUrl
         )
         if ($hideStreamUrl) {
             # yt-dlp 的普通日志和 -v 都会打印带签名的播放地址。
@@ -1913,7 +2027,7 @@ try {
     $sw4 = [System.Diagnostics.Stopwatch]::StartNew()
     $targetToCheck = if ($isHls -or $finalExt -eq "mp4") { $tmpMp4 } else { $tempDownloadPath }
 
-    if ($finalExt -eq "mp4") {
+    if ($finalExt -in @("mp4", "m4a", "mkv", "webm")) {
         Write-Host ("[{0}] [4/4] 正在使用 FFprobe 校验音视频轨道与同步状态..." -f (Get-NowStamp)) -ForegroundColor Cyan
         $probeOut = Invoke-FfprobeJson -FfprobePath $Ffprobe -MediaPath $targetToCheck
         $outFmt = Get-Prop $probeOut "format" $null
@@ -2006,4 +2120,8 @@ try {
     }
     Set-ConsoleTitleSafe "下载失败 - VideoDL"
     exit 1
+} finally {
+    if (-not [string]::IsNullOrWhiteSpace($tempCookieFile)) {
+        Remove-Item -LiteralPath $tempCookieFile -Force -ErrorAction SilentlyContinue
+    }
 }

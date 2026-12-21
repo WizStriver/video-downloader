@@ -1,6 +1,6 @@
 # Video Downloader（多平台便携视频下载工具集）
 
-仓库内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需配置这些工具的系统环境变量。现有平台适配器支持 **虎牙（Huya）**、**X / Twitter**、**798 直播雷达（798.moe）** 和 **抖音（Douyin）**。抖音解析另需本机已授权的 `chrome-cdp-relay`。
+仓库内置便携版 `yt-dlp` 与 `FFmpeg`（`ffmpeg` / `ffprobe`），无需配置这些工具的系统环境变量。现有平台适配器支持 **虎牙（Huya）**、**X / Twitter**、**798 直播雷达（798.moe）**、**抖音（Douyin）** 和 **哔哩哔哩（Bilibili）**。抖音解析另需本机已授权的 `chrome-cdp-relay`。
 
 ## 目录结构
 
@@ -14,6 +14,7 @@ video-downloader/
 │   ├── set_proxy.ps1           # 可选：当前会话代理环境变量开关脚本
 │   └── platforms/
 │       ├── 798moe.ps1          # 798 直播雷达适配（Chrome CDP 会话解析 / 虎牙 CDN 切片直连）
+│       ├── bilibili.ps1        # 哔哩哔哩适配（H.264 优先 / DASH 无损合流 / 可选 Chrome 登录态）
 │       ├── douyin.ps1          # 抖音搜索页与视频直链适配
 │       ├── huya.ps1            # 虎牙平台专属适配（直连解析 / 阿里云 CDN 优选）
 │       └── x.ps1               # X / Twitter 平台专属适配（本地代理探测 / 单推文隔离 / 音画合一 MP4 优先）
@@ -31,6 +32,7 @@ video-downloader/
 | X / Twitter (`x.com` / `twitter.com`) | ✅ 已内置专属优化 | 自动探测本地代理、`--no-playlist` 单视频隔离、优先音画合一 MP4、支持 `-c cookies.txt` |
 | 798 直播雷达 (`798.moe`) | ✅ 已内置专属优化 | 自动读取 Chrome `DevToolsActivePort` / `--cdp` 解析回放元数据与 HLS 清单，直连虎牙 CDN 切片高并发下载与防漂移封装 |
 | 抖音 (`douyin.com`) | ✅ 已内置专属优化 | 从搜索页的 `modal_id` 或视频直链提取作品 ID，复用本机 `chrome-cdp-relay` 获取各画质 MP4 |
+| 哔哩哔哩 (`bilibili.com` / `b23.tv`) | ✅ 已内置专属优化 | 同分辨率优先 H.264、自动 DASH 音画无损合并、支持 `-q audio` 纯音频；可选复用 Chrome `SESSDATA` 解锁 720P/1080P/4K |
 | 其他 `yt-dlp` 支持站点 | 🔧 通用模式支持 | 未命中专属适配器时自动按通用模式解析与下载，后续可按需添加专属适配 |
 
 新增平台适配只需在 `scripts/platforms/` 下添加一个 `.ps1` 文件（例如 `bilibili.ps1`），返回包含 `Name`、`DisplayName`、`Match`、`PreferDirectMetadata`、`AutoDetectLocalProxy`、`NoPlaylist`、`PreferMuxedFormats`、`OptimizeStreamUrl` 等字段的哈希表即可，[download.ps1](scripts/download.ps1) 会自动扫描加载。
@@ -53,6 +55,12 @@ download.bat "https://x.com/example_user/status/1234567890123456789/video/1"
 
 :: 798 直播雷达：只传回放链接（复用已开启远程调试的 Chrome 会话，直连虎牙 CDN 并发下载）
 download.bat "https://798.moe/cut/example_streamer?replay=1234"
+
+:: 哔哩哔哩：自动 DASH 音画无损合并（若 Chrome 已登录且中继可用，自动解锁高清）
+download.bat "https://www.bilibili.com/video/BV1xx411c7mD"
+
+:: 哔哩哔哩 / 任意 DASH 站点：仅下载纯音频（如 m4a）
+download.bat "https://www.bilibili.com/video/BV1xx411c7mD" -q audio
 
 :: 只指定分辨率（仍弹窗选目录）
 download.bat "https://www.huya.com/video/play/1234567890.html" -q 720P
@@ -94,7 +102,7 @@ download.bat "https://www.douyin.com/video/1234567890123456789" --dry-run
 | --- | --- | --- |
 | `-u`, `--url`, `-Url` | 视频链接（也可直接裸传，位置任意） | 必填 |
 | `-o`, `--out`, `--outdir`, `-OutDir` | 保存目录 | 未传时弹窗选择（起始为 `shell:Downloads`） |
-| `-q`, `--quality`, `-Quality` | 分辨率或格式 ID（如 `1080P`/`720P`/`4K`/`best`） | 未传时查询后手动选择 |
+| `-q`, `--quality`, `-Quality` | 分辨率或格式 ID（如 `1080P`/`720P`/`4K`/`best`/`audio`） | 未传时查询后手动选择 |
 | `-p`, `--proxy`, `-Proxy` | 代理地址（如 `http://127.0.0.1:7890`） | 虎牙直连；X 自动探测环境变量/系统代理/`7890`/`7897`/`10809`/`10808` |
 | `--direct`, `-Direct` | 强制直连，禁用本地代理自动探测 | 关闭 |
 | `-c`, `--cookies`, `-Cookies` | 指定 Netscape 格式 `cookies.txt` 文件路径 | 无 |
@@ -112,4 +120,4 @@ download.bat "https://www.douyin.com/video/1234567890123456789" --dry-run
 
 1. **实时进度与分阶段统计**：实时输出双行原位刷新进度面板（带时间戳、进度条、分片计数、瞬时/全程均速 `MiB/s` 与 `Mbps`、ETA 与预计完成时刻）以及各阶段耗时汇总。
 2. **智能代理策略**：虎牙等国内平台默认直连；X / Twitter 在未传 `-p` 且未传 `--direct` 时会自动探测本地代理，避免直接超时。
-3. **HLS 断流防音画漂移与 FFmpeg 封装**：对于 HLS（`.m3u8`）分片流，解析后自动预检 `#EXT-X-DISCONTINUITY` 断流边界——若存在主播断流重连导致的时间戳重置，会按连续区间分组并发下载所有分片，并通过 FFmpeg 分段保留视频 100% 无损直拷（`-c:v copy`）、按时间戳对齐音频（`aresample=async=1` / 纯画面段自动补齐静音轨）后再合并为 Fast-Start 标准 MP4，最后由 `ffprobe` 校验音视频轨时长差（对非断流且只需纯流复制的场景可加 `--copy-audio`）。若平台直接提供音画合一 MP4（如 X `http-*`），则跳过 TS 封装，直接经 `ffprobe` 校验后输出。
+3. **HLS 断流防音画漂移与 DASH 音画无损合流**：对于 HLS（`.m3u8`）分片流，解析后自动预检 `#EXT-X-DISCONTINUITY` 断流边界——若存在主播断流重连导致的时间戳重置，会按连续区间分组并发下载所有分片，并通过 FFmpeg 分段保留视频 100% 无损直拷（`-c:v copy`）、按时间戳对齐音频（`aresample=async=1` / 纯画面段自动补齐静音轨）后再合并为 Fast-Start 标准 MP4，最后由 `ffprobe` 校验音视频轨时长差（对非断流且只需纯流复制的场景可加 `--copy-audio`）。对于 B 站等 DASH 音画分离流，选中视频画质后会自动搭配最佳音轨通过 `yt-dlp` 与内置 `ffmpeg` 无损合并为 Fast-Start MP4；传入 `-q audio` / `-q bestaudio` 可仅下载纯音频。若平台直接提供音画合一 MP4（如 X `http-*`），则跳过 TS 封装，直接经 `ffprobe` 校验后输出。
